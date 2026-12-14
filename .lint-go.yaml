@@ -1,0 +1,17 @@
+# This project's carve-outs from the Go lint baseline (.limen/lint-go.yaml):
+# the baseline's sections, in its shape, holding only what this project adds,
+# changes or takes out (book/per-language.md, "one baseline, per-project
+# carve-outs"). `just do lint go` renders the two on every run.
+golangci:
+  linters:
+    settings:
+      depguard:
+        rules:
+          main:
+            # The three dependencies dnsctl is built on: the house
+            # application toolkit, the CLI framework, and the YAML parser
+            # for the zones file. Everything else stays the baseline's $gostd.
+            allow:
+              - github.com/mycophonic/primordium
+              - github.com/alecthomas/kong
+              - go.yaml.in/yaml/v4
