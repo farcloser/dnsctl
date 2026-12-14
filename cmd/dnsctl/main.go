@@ -1,7 +1,10 @@
 // dnsctl makes deSEC and the registrar match the zones file.
 //
-// plan reads both and prints every change; apply makes them. Tokens come
-// from the environment: DESEC_API_TOKEN and GANDI_PERSONAL_ACCESS_TOKEN.
+// plan reads both and prints every change; apply makes them. A zone's phase
+// in the file holds apply at one step of its move, and a plan that would
+// move a delegation under another signer's published key is refused by
+// both. Tokens come from the environment: DESEC_API_TOKEN and
+// GANDI_PERSONAL_ACCESS_TOKEN.
 package main
 
 import (
@@ -53,7 +56,7 @@ type rootCommand struct {
 	GandiBaseURL     string `default:"https://api.gandi.net/v5/domain/" help:"Gandi domain API base."                                                                                                                              hidden:""`
 
 	Check   checkCommand   `cmd:"" help:"Load and validate the zones file. No token and no network."`
-	Plan    planCommand    `cmd:"" help:"Show what apply would change. Exit 2 when something would."`
+	Plan    planCommand    `cmd:"" help:"Show what apply would change. Exit 2 when something would, 1 when apply would refuse it."`
 	Apply   applyCommand   `cmd:"" help:"Make deSEC and the registrar match the zones file."`
 	Version versionCommand `cmd:"" help:"Print the version."`
 
@@ -142,6 +145,13 @@ func (root *rootCommand) plan(ctx context.Context, path string) (*reconcile.Reco
 	}
 
 	plan.Write(root.out)
+
+	// A plan apply would refuse fails here, for plan as for apply: it is
+	// printed first, the refusal on the zone's own lines, and no approval
+	// is asked for a change that cannot be made.
+	if err := plan.Refused(); err != nil {
+		return nil, nil, fmt.Errorf("plan refused: %w", err)
+	}
 
 	return rec, plan, nil
 }

@@ -17,7 +17,8 @@ dnsctl version
 ```
 
 `plan` exits 0 when nothing would change and 2 when something would, as
-`tofu plan -detailed-exitcode` does, so a workflow can gate on it. Any failure exits 1.
+`tofu plan -detailed-exitcode` does, so a workflow can gate on it. Any failure exits 1,
+a plan `apply` would refuse among them (below).
 
 Tokens come from the environment:
 
@@ -36,6 +37,7 @@ that right.
 zones:
   - name: example.org
     registrar: gandi
+    # phase: staged    # only while a zone signed elsewhere is being moved, below
     records:
       - subname: www
         type: CNAME
@@ -60,9 +62,86 @@ the zone. A TTL is at least 3600, deSEC's minimum.
 3. Sets the delegation at the registrar to deSEC's nameservers.
 4. Publishes deSEC's key at the registrar, and withdraws every key deSEC does not have.
 
-The key is last so that a resolver never sees a signed delegation to a zone still served
-unsigned. A zone created in a run has its key published in the same run: deSEC returns
-the keys on creation.
+A zone delegated to deSEC is reconciled whole on every run. A zone whose delegation is
+not deSEC's yet cannot take steps 3 and 4 in one run, and moves by phases.
+
+## Moving a zone to deSEC
+
+Two steps of the move are each followed by a wait, because resolvers cache what the
+registry published before:
+
+- A resolver keeps a DS record for its TTL after the registry stops serving it. If the
+  zone is signed by another provider, that provider's key is at the registry as a DS. A
+  delegation moved to deSEC while that DS is published, or inside its TTL after, sends
+  the resolver to deSEC's answers with the old DS in hand.
+- A resolver keeps a delegation for its NS records' TTL. deSEC's key published before
+  that has passed meets resolvers still asking the old nameservers.
+
+In both cases the answers do not validate, and the whole domain fails for that resolver.
+
+So `dnsctl` refuses a plan that would, in one run:
+
+- move the delegation while the registrar publishes a key deSEC does not have,
+- move the delegation and publish deSEC's key, or
+- withdraw a key deSEC does not have while the registrar publishes deSEC's key and the
+  delegation is not deSEC's. No phase makes that state, a hand at the registrar does, and
+  no phase leads out of it: the withdrawal would leave deSEC's DS alone over a zone
+  another provider serves. Withdraw deSEC's key at the registrar by hand, then go on.
+
+`plan` prints a refused plan with a `! refused:` line under the zone and exits 1, and
+`apply` writes nothing, for that zone or any other in the file.
+
+`dnsctl` keeps no state and cannot time a wait, so the zone's `phase` in the file says
+how far the move has come, and you move it forward, one apply a phase:
+
+| `phase` | What apply does | Wait before the next |
+|---------|-----------------|----------------------|
+| `staged` | Creates the zone at deSEC and writes its record sets. The registrar is not touched. | None: check the zone at deSEC's nameservers. |
+| `unsigned` | Also withdraws every key at the registrar that deSEC does not have. | The DS record's TTL, from the moment the registry stops serving it. |
+| `delegated` | Also moves the delegation to deSEC's nameservers. | The old delegation's NS TTL, from the moment the registry serves the new one: the larger of the TTL at the registry and in the old zone. |
+| none | Also publishes deSEC's key. The zone is reconciled whole from here. | |
+
+A zone signed elsewhere takes all of them. A domain that was never signed has no key to
+withdraw: it starts at `delegated`, which carries `staged`, and loses the phase after
+the wait.
+
+Before the first apply of a zone signed elsewhere, read its plan at `staged`. It names
+every key the registrar publishes that deSEC does not have, on a line that starts
+`= DNSSEC key at registrar: id`. Compare them with the DS records the registry serves
+(the `dig` commands below). If the registry serves a DS the plan does not list, stop:
+the registrar's API does not show what the registry holds, and `dnsctl` would move the
+delegation under a key it cannot see.
+
+The provider the zone leaves keeps serving it through the whole move, and you keep its
+copy there until the move is over: signed, with the key the registry has, until the
+first wait has passed, since resolvers holding the DS validate its answers until then;
+and answering until the second wait has passed, since resolvers holding the old
+delegation still ask it. Records changed during the move are changed at both providers.
+
+Each phase carries the ones before it, and none undoes a step already taken. `plan`
+prints what a phase holds back on lines that start with `=`, each with the phase that
+does it and the wait that comes first, and keeps printing them when the phase has nothing
+left to change:
+
+```
+zone example.org, held at phase unsigned
+  = delegation at registrar: stays ns-1.gandi.net ns-2.gandi.net; phase delegated moves it to ns1.desec.io ns2.desec.org, once the withdrawn key's DS record has expired from resolvers (its TTL, from the registry no longer serving it)
+  = DNSSEC key at registrar: alg 13 ksk not published; after phase delegated, removing the phase publishes it
+No changes.
+```
+
+The waits are yours to keep. `dnsctl` reads the registrar, not the registry: a registrar
+takes a change at once and hands it to the registry after, so count each wait from what
+the registry's own nameservers answer, with no cache in between:
+
+```bash
+dig +short NS world.                                    # the registry's nameservers, for a .world domain
+dig +norecurse DS example.world @<one of them>          # gone, and its TTL while it is there
+dig +norecurse NS example.world @<one of them>          # the delegation, and its TTL
+```
+
+Between `unsigned` and the end of the move the zone is not signed: resolvers treat it as
+any unsigned zone.
 
 ## Releases
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/mycophonic/primordium/fault"
@@ -30,6 +31,28 @@ const (
 // MinimumTTL is deSEC's default floor for a record set's TTL, in seconds.
 const MinimumTTL = 3600
 
+// The phases of a zone's move to deSEC, in the order the move takes them.
+// A phase holds apply at one step, and each carries the ones before it: the
+// tool keeps no state and cannot time the wait between two steps, so the
+// file says how far the zone has come, and its reader moves it forward. A
+// zone with no phase is reconciled whole.
+const (
+	// PhaseStaged is the zone and its record sets at deSEC, the registrar
+	// untouched.
+	PhaseStaged = "staged"
+	// PhaseUnsigned adds the withdrawal of every key the registrar
+	// publishes that deSEC does not have.
+	PhaseUnsigned = "unsigned"
+	// PhaseDelegated adds the delegation to deSEC's nameservers. deSEC's
+	// key is published once the phase is removed.
+	PhaseDelegated = "delegated"
+)
+
+// Phases returns the phases in order.
+func Phases() []string {
+	return []string{PhaseStaged, PhaseUnsigned, PhaseDelegated}
+}
+
 // ErrInvalidZonesFile is the sentinel every validation failure wraps.
 var ErrInvalidZonesFile = fault.ErrInvalidArgument
 
@@ -43,10 +66,12 @@ type Config struct {
 	Zones []Zone `yaml:"zones"`
 }
 
-// Zone is one domain: its registrar and the record sets it carries.
+// Zone is one domain: its registrar, the record sets it carries, and the
+// phase its move to deSEC is held at, empty when it is not held.
 type Zone struct {
 	Name      string  `yaml:"name"`
 	Registrar string  `yaml:"registrar"`
+	Phase     string  `yaml:"phase"`
 	Records   []RRset `yaml:"records"`
 }
 
@@ -120,6 +145,11 @@ func (z *Zone) validate() error {
 
 	if z.Registrar != RegistrarGandi {
 		return fmt.Errorf("%w: registrar %q is not %q", ErrInvalidZonesFile, z.Registrar, RegistrarGandi)
+	}
+
+	if z.Phase != "" && !slices.Contains(Phases(), z.Phase) {
+		return fmt.Errorf("%w: phase %q is not one of %s (a zone that is not held has none)",
+			ErrInvalidZonesFile, z.Phase, strings.Join(Phases(), ", "))
 	}
 
 	seen := make(map[string]struct{}, len(z.Records))

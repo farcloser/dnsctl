@@ -27,9 +27,12 @@ zones:
 `
 
 // fakes serves one zone at deSEC and its delegation at Gandi, read-only:
-// enough for plan, which never writes.
+// enough for plan, which never writes. elsewhere is the zone still
+// delegated to another provider that signs it, whose key the registrar
+// publishes.
 type fakes struct {
-	rrsets []desec.RRset
+	rrsets    []desec.RRset
+	elsewhere bool
 }
 
 func (f *fakes) desec(w http.ResponseWriter, r *http.Request) {
@@ -45,12 +48,16 @@ func (f *fakes) desec(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (*fakes) gandi(w http.ResponseWriter, r *http.Request) {
+func (f *fakes) gandi(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v5/domain/domains/example.org/")
 
 	switch {
+	case r.Method == http.MethodGet && path == "nameservers" && f.elsewhere:
+		_ = json.NewEncoder(w).Encode([]string{"ns-1.gandi.net", "ns-2.gandi.net"})
 	case r.Method == http.MethodGet && path == "nameservers":
 		_ = json.NewEncoder(w).Encode(reconcile.Nameservers())
+	case r.Method == http.MethodGet && path == "dnskeys" && f.elsewhere:
+		_, _ = w.Write([]byte(`[{"id": 5, "algorithm": 13, "type": "ksk", "public_key": "THEIRKEY"}]`))
 	case r.Method == http.MethodGet && path == "dnskeys":
 		_, _ = w.Write([]byte("[]"))
 	default:
@@ -62,6 +69,13 @@ func (*fakes) gandi(w http.ResponseWriter, r *http.Request) {
 func plan(t *testing.T, f *fakes) (code int, stdout, stderr string) {
 	t.Helper()
 
+	return command(t, f, "plan", zonesFile)
+}
+
+// command runs plan or apply on a zones file against the fakes.
+func command(t *testing.T, f *fakes, name, file string) (code int, stdout, stderr string) {
+	t.Helper()
+
 	ds := httptest.NewServer(http.HandlerFunc(f.desec))
 	gs := httptest.NewServer(http.HandlerFunc(f.gandi))
 
@@ -69,7 +83,7 @@ func plan(t *testing.T, f *fakes) (code int, stdout, stderr string) {
 	t.Cleanup(gs.Close)
 
 	path := filepath.Join(t.TempDir(), "zones.yaml")
-	if err := os.WriteFile(path, []byte(zonesFile), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -82,7 +96,7 @@ func plan(t *testing.T, f *fakes) (code int, stdout, stderr string) {
 		"--gandi-token", "gandi",
 		"--desec-base-url", ds.URL + "/api/v1/",
 		"--gandi-base-url", gs.URL + "/v5/domain/",
-		"plan", path,
+		name, path,
 	}, &out, &errOut)
 
 	return code, out.String(), errOut.String()
@@ -208,5 +222,64 @@ func TestVersionPrintsTheStamp(t *testing.T) {
 
 	if out.String() != version+"\n" {
 		t.Fatalf("stdout %q, want %q", out.String(), version+"\n")
+	}
+}
+
+// A zone signed elsewhere, in a file that would move its delegation at
+// once: plan prints the plan, the refusal in it, and fails, and so does
+// apply, before either service is written to (the fakes refuse any write
+// with a 404, which would be the error reported).
+func TestARefusedPlanExitsOne(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"plan", "apply"} {
+		code, stdout, stderr := command(t, &fakes{rrsets: []desec.RRset{}, elsewhere: true}, name, zonesFile)
+
+		if code != exitError {
+			t.Fatalf("%s: exit %d, stdout %q", name, code, stdout)
+		}
+
+		if !strings.Contains(stdout, "~ www CNAME") ||
+			!strings.Contains(stdout, "! refused: the delegation would move") {
+			t.Fatalf("%s: stdout %q", name, stdout)
+		}
+
+		if !strings.Contains(stderr, "zone example.org: requirements failed: the delegation would move") {
+			t.Fatalf("%s: stderr %q", name, stderr)
+		}
+	}
+}
+
+// The same zone held at its first phase: the record sets are the change,
+// the registrar's part is held and said, and plan exits as for any change.
+func TestAHeldZonePlansItsOwnStep(t *testing.T) {
+	t.Parallel()
+
+	staged := strings.Replace(zonesFile, "registrar: gandi", "registrar: gandi\n    phase: staged", 1)
+
+	code, stdout, stderr := command(t, &fakes{rrsets: []desec.RRset{}, elsewhere: true}, "plan", staged)
+	if code != exitChanges {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+
+	for _, want := range []string{
+		"zone example.org, held at phase staged",
+		"~ www CNAME",
+		"= DNSSEC key at registrar: id 5 alg 13 ksk stays; phase unsigned withdraws it",
+		"= delegation at registrar: stays ns-1.gandi.net ns-2.gandi.net; phase delegated moves it to ns1.desec.io ns2.desec.org",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, stdout)
+		}
+	}
+
+	// Its record sets written, the held zone changes nothing and exits 0,
+	// and still says what it holds.
+	code, stdout, stderr = command(t, &fakes{elsewhere: true, rrsets: []desec.RRset{
+		{Subname: "www", Type: "CNAME", TTL: 3600, Records: []string{"site.pages.dev."}},
+	}}, "plan", staged)
+	if code != exitOK || !strings.Contains(stdout, "No changes.") ||
+		!strings.Contains(stdout, "phase unsigned withdraws it") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }

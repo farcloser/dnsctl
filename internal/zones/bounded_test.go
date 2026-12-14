@@ -2,7 +2,8 @@ package zones_test
 
 // The validation rules as the package documents them, walked at their
 // edges: every name shape a domain or a subname can take, the TTL at and
-// under the floor, every record shape of every type, and the CNAME rules;
+// under the floor, every record shape of every type, the CNAME rules, and
+// the phases;
 // each held to a model written from the rules in zones.go's comments, so
 // a rule that drifts is seen against its statement.
 
@@ -94,6 +95,16 @@ func (ruleModel) record(typ, rec string) bool {
 	}
 }
 
+// A zone is held at one of three phases, or at none.
+func (ruleModel) phase(phase string) bool {
+	switch phase {
+	case "", "staged", "unsigned", "delegated":
+		return true
+	default:
+		return false
+	}
+}
+
 func (m ruleModel) rrset(r zones.RRset) bool {
 	if !m.subname(r.Subname) || r.TTL < zones.MinimumTTL || len(r.Records) == 0 {
 		return false
@@ -120,7 +131,7 @@ func (m ruleModel) config(c *zones.Config) bool {
 	seenZones := map[string]bool{}
 
 	for _, z := range c.Zones {
-		if !m.domain(z.Name) || z.Registrar != "gandi" || seenZones[z.Name] {
+		if !m.domain(z.Name) || z.Registrar != "gandi" || seenZones[z.Name] || !m.phase(z.Phase) {
 			return false
 		}
 
@@ -213,6 +224,14 @@ func TestDuplicatesAndRegistrars(t *testing.T) {
 
 	for _, registrar := range []string{"gandi", "Gandi", "GANDI", "", "desec", "gandi "} {
 		check(t, "registrar "+registrar, one("example.org", registrar, set("www", "A", 3600, "192.0.2.1")))
+	}
+
+	for _, phase := range []string{
+		"", "staged", "unsigned", "delegated", "Staged", "live", "signed", "staged ", " ", "none", "delegated,unsigned",
+	} {
+		check(t, fmt.Sprintf("phase %q", phase), &zones.Config{Zones: []zones.Zone{
+			{Name: "example.org", Registrar: "gandi", Phase: phase},
+		}})
 	}
 
 	check(t, "no zones", &zones.Config{})
