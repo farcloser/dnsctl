@@ -73,6 +73,12 @@ zones:
   - name: example.org
     registrar: other
 `,
+		"unknown phase": `
+zones:
+  - name: example.org
+    registrar: gandi
+    phase: live
+`,
 		"relative CNAME": `
 zones:
   - name: example.org
@@ -157,5 +163,25 @@ func TestLoadMissingFile(t *testing.T) {
 	_, err := zones.Load(filepath.Join(t.TempDir(), "absent.yaml"))
 	if err == nil {
 		t.Fatal("expected an error for a missing file")
+	}
+}
+
+func TestLoadReadsThePhase(t *testing.T) {
+	t.Parallel()
+
+	for _, phase := range zones.Phases() {
+		cfg, err := zones.Load(write(t, "zones:\n  - name: example.org\n    registrar: gandi\n    phase: "+phase+"\n"))
+		if err != nil {
+			t.Fatalf("Load with phase %s: %v", phase, err)
+		}
+
+		if cfg.Zones[0].Phase != phase {
+			t.Fatalf("Phase = %q, want %q", cfg.Zones[0].Phase, phase)
+		}
+	}
+
+	cfg, err := zones.Load(write(t, valid))
+	if err != nil || cfg.Zones[0].Phase != "" {
+		t.Fatalf("a zone that names no phase: err=%v phase=%q", err, cfg.Zones[0].Phase)
 	}
 }

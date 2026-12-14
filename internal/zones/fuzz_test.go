@@ -23,6 +23,8 @@ func FuzzLoad(f *testing.F) {
 	f.Add(
 		"zones:\n  - name: example.org\n    registrar: gandi\n    records:\n      - {subname: \"\", type: MX, ttl: 3600, records: [\"10 m.\"]}\n",
 	)
+	f.Add("zones:\n  - name: example.org\n    registrar: gandi\n    phase: staged\n")
+	f.Add("zones:\n  - name: example.org\n    registrar: gandi\n    phase: live\n")
 	f.Add("")
 	f.Add("- not a mapping")
 	f.Add("zones: {a: b}")

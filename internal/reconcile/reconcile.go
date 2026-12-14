@@ -2,6 +2,26 @@
 // hold. Plan reads both and lists every difference; Apply makes the
 // changes, in the order the DNSSEC chain requires: the zone, its record
 // sets, the delegation, and only then the key published at the registrar.
+//
+// A zone whose delegation is not deSEC's yet cannot take that order in one
+// run: two of its steps are each followed by a wait. A resolver holds a DS
+// record for its TTL after the registrar withdraws it, so a delegation
+// moved to deSEC while another signer's key is published, or inside that
+// time, sends the resolver to answers its DS does not validate. And a
+// resolver holds a delegation for its NS records' TTL, so deSEC's key
+// published in the run that moves the delegation meets resolvers still
+// asking the old nameservers, whose answers it does not validate either.
+// In both cases the whole domain fails. So a plan is refused, and nothing
+// of it applied, when it would move the delegation while the registrar
+// publishes a key deSEC does not have, or move the delegation and publish
+// deSEC's key in one run; and when it would withdraw another signer's key
+// from beside deSEC's while the delegation is elsewhere, a state only a
+// hand makes. The zone moves by phases instead
+// (zones.PhaseStaged, PhaseUnsigned, PhaseDelegated), each a run of its
+// own with the wait between them the reader's to keep: the tool keeps no
+// state and cannot time it. A phase holds apply at one step and carries
+// the steps before it; what it holds back is in the plan, with the phase
+// that does it. A phase never undoes a step already taken.
 package reconcile
 
 import (
@@ -36,7 +56,10 @@ type Plan struct {
 
 // ZonePlan is the changes for one zone.
 type ZonePlan struct {
-	Name         string
+	Name string
+	// Phase is the phase the file holds the zone at, empty when it is not
+	// held.
+	Phase        string
 	CreateDomain bool
 	// RRsets to write in one bulk request; a set with no records is a
 	// deletion.
@@ -49,6 +72,47 @@ type ZonePlan struct {
 	KeysToCreate []gandi.KeySpec
 	KeysToDelete []gandi.Key
 	KeysPending  bool
+	// Held is what the zone's phase keeps this apply from doing. It is
+	// not part of the changes: a plan that holds something and changes
+	// nothing is empty.
+	Held Held
+	// Refusal, when not empty, is why apply will not run: the plan would
+	// take two steps of the chain that a wait must separate.
+	Refusal string
+
+	// What the registrar holds now: the delegation, for the plan's text,
+	// and the published keys, which a zone created in the run is diffed
+	// against once deSEC has returned its own.
+	delegation []string
+	published  []gandi.Key
+}
+
+// Held is the part of a zone's reconciliation its phase holds back: the
+// same three changes a ZonePlan carries at the registrar.
+type Held struct {
+	Nameservers  []string
+	KeysToCreate []gandi.KeySpec
+	KeysToDelete []gandi.Key
+	KeysPending  bool
+}
+
+func (h *Held) empty() bool {
+	return h.Nameservers == nil && len(h.KeysToCreate) == 0 && len(h.KeysToDelete) == 0 && !h.KeysPending
+}
+
+// ErrRefused is what a plan apply will not run wraps.
+var ErrRefused = fault.ErrMissingRequirements
+
+// Refused returns the first zone's refusal as an error, nil when apply can
+// run the plan.
+func (p *Plan) Refused() error {
+	for i := range p.Zones {
+		if p.Zones[i].Refusal != "" {
+			return fmt.Errorf("zone %s: %w: %s", p.Zones[i].Name, ErrRefused, p.Zones[i].Refusal)
+		}
+	}
+
+	return nil
 }
 
 // Empty reports whether the plan changes nothing.
@@ -62,16 +126,20 @@ func (p *Plan) Empty() bool {
 	return true
 }
 
-// Write prints the plan for a reader.
+// Write prints the plan for a reader. A plan that changes nothing says so,
+// after the zones whose phase holds something back: a zone in the middle
+// of its move is never out of sight.
 func (p *Plan) Write(out io.Writer) {
-	if p.Empty() {
-		fmt.Fprintln(out, "No changes.")
-
-		return
-	}
+	empty := p.Empty()
 
 	for i := range p.Zones {
-		p.Zones[i].write(out)
+		if !empty || !p.Zones[i].Held.empty() {
+			p.Zones[i].write(out)
+		}
+	}
+
+	if empty {
+		fmt.Fprintln(out, "No changes.")
 	}
 }
 
@@ -81,7 +149,11 @@ func (z *ZonePlan) empty() bool {
 }
 
 func (z *ZonePlan) write(out io.Writer) {
-	fmt.Fprintf(out, "zone %s\n", z.Name)
+	if z.Phase == "" {
+		fmt.Fprintf(out, "zone %s\n", z.Name)
+	} else {
+		fmt.Fprintf(out, "zone %s, held at phase %s\n", z.Name, z.Phase)
+	}
 
 	if z.CreateDomain {
 		fmt.Fprintln(out, "  + create zone at deSEC")
@@ -105,6 +177,56 @@ func (z *ZonePlan) write(out io.Writer) {
 
 	if z.KeysPending {
 		fmt.Fprintln(out, "  ? DNSSEC keys: known once the zone exists; plan again after apply")
+	}
+
+	z.writeHeld(out)
+
+	if z.Refusal != "" {
+		fmt.Fprintf(out, "  ! refused: %s\n", z.Refusal)
+	}
+}
+
+// writeHeld prints what the phase holds back, each line with the phase
+// that does it and the wait that comes first.
+func (z *ZonePlan) writeHeld(out io.Writer) {
+	held := &z.Held
+
+	for _, key := range held.KeysToDelete {
+		fmt.Fprintf(out, "  = DNSSEC key at registrar: id %d alg %d %s stays; phase %s withdraws it\n",
+			key.ID, key.Algorithm, key.Type, zones.PhaseUnsigned)
+	}
+
+	if held.Nameservers != nil {
+		wait := ""
+		if z.Phase == zones.PhaseUnsigned {
+			wait = ", once the withdrawn key's DS record has expired from resolvers " +
+				"(its TTL, from the registry no longer serving it)"
+		}
+
+		fmt.Fprintf(out, "  = delegation at registrar: stays %s; phase %s moves it to %s%s\n",
+			strings.Join(z.delegation, " "), zones.PhaseDelegated, strings.Join(held.Nameservers, " "), wait)
+	}
+
+	// The key follows the delegation, in a run of its own: while the
+	// delegation is held too, removing the phase would ask for both at
+	// once, and be refused.
+	when := "removing the phase publishes"
+	if held.Nameservers != nil {
+		when = "after phase " + zones.PhaseDelegated + ", removing the phase publishes"
+	}
+
+	wait := ""
+	if z.Phase == zones.PhaseDelegated {
+		wait = ", once the old delegation has expired from resolvers (its NS TTL, from the registry serving the new one)"
+	}
+
+	for _, key := range held.KeysToCreate {
+		fmt.Fprintf(out, "  = DNSSEC key at registrar: alg %d %s not published; %s it%s\n",
+			key.Algorithm, key.Type, when, wait)
+	}
+
+	if held.KeysPending {
+		fmt.Fprintf(out, "  = DNSSEC keys: deSEC's are known once the zone exists; %s them%s\n", when, wait)
 	}
 }
 
@@ -145,12 +267,16 @@ func (r *Reconciler) Plan(ctx context.Context, cfg *zones.Config) (*Plan, error)
 	return plan, nil
 }
 
-// Apply makes every change in the plan. A zone created here has its keys
-// published too: deSEC returns them on creation, so the chain completes in
-// one run.
+// Apply makes every change in the plan. A zone created here, its
+// delegation already deSEC's, has its keys published too: deSEC returns
+// them on creation. A plan with a refusal in it is not applied at all.
 func (r *Reconciler) Apply(ctx context.Context, plan *Plan) error {
 	// Refused before any zone is written, not after the record sets and
 	// delegation of other zones have been.
+	if err := plan.Refused(); err != nil {
+		return err
+	}
+
 	if !r.DeSEC.CanCreateDomains() {
 		for i := range plan.Zones {
 			if plan.Zones[i].CreateDomain {
@@ -172,7 +298,11 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan) error {
 }
 
 func (r *Reconciler) planZone(ctx context.Context, zone *zones.Zone) (*ZonePlan, error) {
-	zonePlan := &ZonePlan{Name: zone.Name}
+	zonePlan := &ZonePlan{Name: zone.Name, Phase: zone.Phase}
+
+	// The keys deSEC has for the zone: none while it does not exist, so
+	// every key the registrar publishes then is one deSEC does not have.
+	var keys []desec.Key
 
 	domain, err := r.DeSEC.GetDomain(ctx, zone.Name)
 
@@ -184,45 +314,111 @@ func (r *Reconciler) planZone(ctx context.Context, zone *zones.Zone) (*ZonePlan,
 	case err != nil:
 		return nil, fmt.Errorf("reading zone: %w", err)
 	default:
-		if planErr := r.planExisting(ctx, zone, domain, zonePlan); planErr != nil {
-			return nil, planErr
+		keys = domain.Keys
+
+		current, listErr := r.DeSEC.ListRRsets(ctx, zone.Name)
+		if listErr != nil {
+			return nil, fmt.Errorf("reading record sets: %w", listErr)
 		}
+
+		zonePlan.RRsets = diffRRsets(current, wantedRRsets(zone))
 	}
 
-	nameservers, err := r.Gandi.Nameservers(ctx, zone.Name)
+	zonePlan.published, err = r.Gandi.Keys(ctx, zone.Name)
+	if err != nil {
+		return nil, fmt.Errorf("reading published keys: %w", err)
+	}
+
+	zonePlan.KeysToCreate, zonePlan.KeysToDelete = diffKeys(zonePlan.published, keys)
+
+	zonePlan.delegation, err = r.Gandi.Nameservers(ctx, zone.Name)
 	if err != nil {
 		return nil, fmt.Errorf("reading delegation: %w", err)
 	}
 
-	if !sameSet(nameservers, Nameservers()) {
+	if !sameSet(zonePlan.delegation, Nameservers()) {
 		zonePlan.Nameservers = Nameservers()
 	}
+
+	zonePlan.hold()
 
 	return zonePlan, nil
 }
 
-// planExisting fills the record-set and key diffs for a zone deSEC holds.
-func (r *Reconciler) planExisting(
-	ctx context.Context,
-	zone *zones.Zone,
-	domain *desec.Domain,
-	zonePlan *ZonePlan,
-) error {
-	current, err := r.DeSEC.ListRRsets(ctx, zone.Name)
-	if err != nil {
-		return fmt.Errorf("reading record sets: %w", err)
+// The steps a phase lets apply take at the registrar. The zone and its
+// record sets are written at every phase.
+func withdrawsKeys(phase string) bool  { return phase != zones.PhaseStaged }
+func setsDelegation(phase string) bool { return phase == "" || phase == zones.PhaseDelegated }
+func publishesKeys(phase string) bool  { return phase == "" }
+
+// hold moves what the zone's phase does not allow yet out of the changes
+// and into Held, then refuses what is left if it would leave resolvers a
+// DS record the zone they reach does not carry. Three orders do:
+//
+//   - a key deSEC does not have withdrawn while deSEC's is published and
+//     the delegation is elsewhere: deSEC's would be the one DS left over a
+//     zone another provider serves. The tool never makes that state, a key
+//     added at the registrar by hand does, and no phase leads out of it;
+//   - the delegation moved while the registrar publishes a key deSEC does
+//     not have (that key is in KeysToDelete, and the wait between the two
+//     is its DS record's TTL);
+//   - deSEC's key published in the run that moves the delegation (the
+//     wait is the old delegation's NS TTL). Only a zone with no phase can
+//     ask for it: phase delegated holds the key.
+func (z *ZonePlan) hold() {
+	// Read before the phase has its say: where the delegation is and whose
+	// keys the registrar publishes do not depend on what this run may do.
+	elsewhere := z.Nameservers != nil
+	ours := len(z.published) > len(z.KeysToDelete)
+
+	if !withdrawsKeys(z.Phase) {
+		z.Held.KeysToDelete, z.KeysToDelete = z.KeysToDelete, nil
 	}
 
-	zonePlan.RRsets = diffRRsets(current, wantedRRsets(zone))
-
-	published, err := r.Gandi.Keys(ctx, zone.Name)
-	if err != nil {
-		return fmt.Errorf("reading published keys: %w", err)
+	if !setsDelegation(z.Phase) {
+		z.Held.Nameservers, z.Nameservers = z.Nameservers, nil
 	}
 
-	zonePlan.KeysToCreate, zonePlan.KeysToDelete = diffKeys(published, domain.Keys)
+	if !publishesKeys(z.Phase) {
+		z.Held.KeysToCreate, z.KeysToCreate = z.KeysToCreate, nil
+		z.Held.KeysPending, z.KeysPending = z.KeysPending, false
+	}
 
-	return nil
+	switch {
+	case elsewhere && ours && len(z.KeysToDelete) > 0:
+		z.Refusal = fmt.Sprintf(
+			"the registrar publishes deSEC's key and a key deSEC does not have (id %s) while the delegation is "+
+				"not deSEC's: withdrawing the other key would leave resolvers deSEC's DS record over a zone "+
+				"another provider serves, and fail the whole domain. Withdraw deSEC's key at the registrar by "+
+				"hand; the move publishes it again at its end",
+			keyIDs(z.KeysToDelete),
+		)
+	case z.Nameservers == nil:
+	case len(z.KeysToDelete) > 0:
+		z.Refusal = fmt.Sprintf(
+			"the delegation would move to deSEC while the registrar publishes a key deSEC does not have (id %s): "+
+				"resolvers holding its DS record would fail the whole domain. Hold the zone at phase %s to "+
+				"withdraw the key, wait out the DS record's TTL, then move the delegation at phase %s",
+			keyIDs(z.KeysToDelete), zones.PhaseUnsigned, zones.PhaseDelegated,
+		)
+	case len(z.KeysToCreate) > 0 || z.KeysPending:
+		z.Refusal = fmt.Sprintf(
+			"the delegation would move to deSEC and deSEC's key be published in one run: resolvers still "+
+				"holding the old delegation would fail the whole domain. Hold the zone at phase %s to move "+
+				"the delegation, wait out the old delegation's NS TTL, then remove the phase",
+			zones.PhaseDelegated,
+		)
+	default:
+	}
+}
+
+func keyIDs(keys []gandi.Key) string {
+	ids := make([]string, 0, len(keys))
+	for _, key := range keys {
+		ids = append(ids, strconv.Itoa(key.ID))
+	}
+
+	return strings.Join(ids, ", ")
 }
 
 func (r *Reconciler) applyZone(ctx context.Context, zonePlan *ZonePlan) error {
@@ -236,10 +432,15 @@ func (r *Reconciler) applyZone(ctx context.Context, zonePlan *ZonePlan) error {
 
 		slog.InfoContext(ctx, "zone created", "zone", zonePlan.Name)
 
-		if len(created.Keys) == 0 {
+		// The plan could not know deSEC's keys; the keys to withdraw it
+		// already has, every published one, and the phase has had its say
+		// on them.
+		switch {
+		case len(created.Keys) == 0:
 			slog.WarnContext(ctx, "zone created without keys yet; plan again to publish DNSSEC", "zone", zonePlan.Name)
-		} else {
-			toCreate, toDelete = diffKeys(nil, created.Keys)
+		case publishesKeys(zonePlan.Phase):
+			toCreate, _ = diffKeys(zonePlan.published, created.Keys)
+		default:
 		}
 	}
 
