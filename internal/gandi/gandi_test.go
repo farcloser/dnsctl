@@ -122,3 +122,64 @@ func TestNameserversAndKeys(t *testing.T) {
 		t.Fatalf("err = %v, want ErrAuthenticationFailure", err)
 	}
 }
+
+// A registration is read with the four things the tool judges, and a field
+// the answer lacks stays nil: unknown, not off.
+func TestDomainReadsTheRegistration(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v5/domain/domains/example.org":
+			_, _ = io.WriteString(w, `{
+				"fqdn": "example.org", "tld": "org", "can_tld_lock": true,
+				"status": ["clientTransferProhibited"],
+				"autorenew": {"href": "x", "enabled": true, "duration": 1},
+				"dates": {"registry_created_at": "2019-02-13T10:04:18Z", "registry_ends_at": "2027-02-13T10:04:18Z"},
+				"nameservers": ["ns1.desec.io"]
+			}`)
+		case "GET /v5/domain/domains/bare.org":
+			_, _ = io.WriteString(w, `{"fqdn": "bare.org"}`)
+		default:
+			http.Error(w, r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := gandi.New(srv.Client(), srv.URL+"/v5/domain/", "pat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := c.Domain(t.Context(), "example.org")
+	if err != nil {
+		t.Fatalf("Domain: %v", err)
+	}
+
+	ends := got.Dates.RegistryEndsAt
+	if ends == nil || ends.UTC().Format("2006-01-02T15:04:05Z") != "2027-02-13T10:04:18Z" {
+		t.Errorf("registry_ends_at = %v", ends)
+	}
+
+	if got.AutoRenew.Enabled == nil || !*got.AutoRenew.Enabled || got.CanTLDLock == nil || !*got.CanTLDLock {
+		t.Errorf("autorenew %v, can_tld_lock %v", got.AutoRenew.Enabled, got.CanTLDLock)
+	}
+
+	if len(got.Status) != 1 || got.Status[0] != "clientTransferProhibited" {
+		t.Errorf("status = %v", got.Status)
+	}
+
+	bare, err := c.Domain(t.Context(), "bare.org")
+	if err != nil {
+		t.Fatalf("Domain: %v", err)
+	}
+
+	if bare.Dates.RegistryEndsAt != nil || bare.AutoRenew.Enabled != nil || bare.CanTLDLock != nil ||
+		bare.Status != nil {
+		t.Errorf("a field the answer lacks is not nil: %+v", bare)
+	}
+
+	if _, err = c.Domain(t.Context(), "absent.org"); !errors.Is(err, fault.ErrNotFound) {
+		t.Errorf("absent domain: err = %v, want ErrNotFound", err)
+	}
+}

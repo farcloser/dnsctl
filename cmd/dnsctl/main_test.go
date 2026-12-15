@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/farcloser/dnsctl/internal/desec"
 	"github.com/farcloser/dnsctl/internal/reconcile"
@@ -33,6 +34,8 @@ zones:
 type fakes struct {
 	rrsets    []desec.RRset
 	elsewhere bool
+	// registration is the domain as the registrar answers it, JSON.
+	registration string
 }
 
 // The tokens the fakes answer to, and nothing else: a token read wrong, a
@@ -63,6 +66,8 @@ func (f *fakes) gandi(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Header.Get("Authorization") != "Bearer "+registrarToken:
 		http.Error(w, "bad token", http.StatusUnauthorized)
+	case r.Method == http.MethodGet && r.URL.Path == "/v5/domain/domains/example.org" && f.registration != "":
+		_, _ = w.Write([]byte(f.registration))
 	case r.Method == http.MethodGet && path == "nameservers" && f.elsewhere:
 		_ = json.NewEncoder(w).Encode([]string{"ns-1.gandi.net", "ns-2.gandi.net"})
 	case r.Method == http.MethodGet && path == "nameservers":
@@ -97,7 +102,8 @@ func command(t *testing.T, f *fakes, name, file string) (code int, stdout, stder
 	return commandWith(t, f, environment{envDesec: routineToken, envGandi: registrarToken}, name, file)
 }
 
-// commandWith is command in the environment given.
+// commandWith is command in the environment given. name is the command,
+// with its flags when it has some.
 func commandWith(
 	t *testing.T, f *fakes, env environment, name, file string,
 ) (code int, stdout, stderr string) {
@@ -116,11 +122,12 @@ func commandWith(
 
 	var out, errOut bytes.Buffer
 
-	code = run(t.Context(), env.lookup, []string{
+	args := append([]string{
 		"--desec-base-url", ds.URL + "/api/v1/",
 		"--gandi-base-url", gs.URL + "/v5/domain/",
-		name, path,
-	}, &out, &errOut)
+	}, strings.Fields(name)...)
+
+	code = run(t.Context(), env.lookup, append(args, path), &out, &errOut)
 
 	return code, out.String(), errOut.String()
 }
@@ -518,6 +525,75 @@ func TestHelpEndsTheRun(t *testing.T) {
 
 		if strings.Contains(out.String(), "valid, zones") || strings.Contains(out.String(), version+"\n") {
 			t.Errorf("%v: the command ran after its help:\n%s", args, out.String())
+		}
+	}
+}
+
+// registrationEnding is a locked, auto-renewing domain whose registration
+// ends that long from now.
+func registrationEnding(in time.Duration) string {
+	return `{"status": ["clientTransferProhibited"], "can_tld_lock": true, "autorenew": {"enabled": true},
+		"dates": {"registry_ends_at": "` + time.Now().Add(in).UTC().Format(time.RFC3339) + `"}}`
+}
+
+// domains asks the registrar only: with its token and no other, a domain
+// with nothing to look at exits 0, and one whose registration ends inside
+// the window exits 2, as plan does for changes. The window is --days.
+func TestDomainsReportsTheRegistrations(t *testing.T) {
+	t.Parallel()
+
+	const day = 24 * time.Hour
+
+	env := environment{envGandi: registrarToken}
+
+	for name, tc := range map[string]struct {
+		ends    time.Duration
+		command string
+		code    int
+		want    string
+	}{
+		"far off":            {ends: 400 * day, command: "domains", code: exitOK, want: "Nothing to look at.\n"},
+		"inside the default": {ends: 20 * day, command: "domains", code: exitChanges, want: "  ! registration ends "},
+		"a shorter window":   {ends: 20 * day, command: "domains --days 7", code: exitOK, want: "Nothing to look at.\n"},
+		"a longer window":    {ends: 400 * day, command: "domains --days 500", code: exitChanges, want: "1 to look at.\n"},
+	} {
+		f := &fakes{registration: registrationEnding(tc.ends)}
+
+		code, stdout, stderr := commandWith(t, f, env, tc.command, zonesFile)
+		if code != tc.code || !strings.Contains(stdout, tc.want) || !strings.HasPrefix(stdout, "domain example.org\n") {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+}
+
+func TestDomainsFailures(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		env     environment
+		command string
+		want    string
+	}{
+		"no token": {
+			env:     environment{envDesec: routineToken},
+			command: "domains",
+			want:    "GANDI_PERSONAL_ACCESS_TOKEN is not set, nor GANDI_PERSONAL_ACCESS_TOKEN_FILE",
+		},
+		"a domain the registrar does not have": {
+			env:     environment{envGandi: registrarToken},
+			command: "domains",
+			want:    "reading the registrations: domain example.org: resource not found",
+		},
+		"a window before now": {
+			env:     environment{envGandi: registrarToken},
+			command: "domains --days=-1",
+			want:    "--days is -1",
+		},
+	} {
+		// No registration in the fakes: the registrar answers 404.
+		code, stdout, stderr := commandWith(t, &fakes{}, tc.env, tc.command, zonesFile)
+		if code != exitError || !strings.Contains(stderr, tc.want) || stdout != "" {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
 		}
 	}
 }

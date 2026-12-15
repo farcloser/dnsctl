@@ -13,6 +13,7 @@ It keeps no state: the file and the two services are compared on every run.
 dnsctl check zones.yaml    # load and validate the file; no token, no network
 dnsctl plan zones.yaml     # print every change apply would make
 dnsctl apply zones.yaml    # make them
+dnsctl domains zones.yaml  # report each domain's registration at the registrar
 dnsctl version
 ```
 
@@ -186,6 +187,39 @@ dig +norecurse NS example.world @<one of them>          # the delegation, and it
 Between `unsigned` and the end of the move the zone is not signed: resolvers treat it as
 any unsigned zone.
 
+## The registrations
+
+A zone is served only while its domain is registered and delegated. A registration that
+lapses, or a domain transferred away, takes every record down whatever the zone holds, so
+`dnsctl domains` reads each domain of the file at the registrar and says what needs a
+look:
+
+```
+domain example.org
+    registration ends 2027-03-01, in 441 days
+    auto-renew on
+    transfer lock on
+domain example.net
+  ! registration ends 2026-12-30, in 15 days
+  ! auto-renew off
+  ! transfer lock off
+3 to look at.
+```
+
+A line that starts with `!` is flagged:
+
+- a registration that ends within 30 days, or `--days`, or has ended;
+- auto-renew off;
+- the transfer lock off, where the top-level domain offers one;
+- a status under which the domain does not resolve or is on its way out: `clientHold`,
+  `serverHold`, `inactive`, `redemptionPeriod`, `pendingRestore`, `pendingDelete`;
+- a date or a setting the registrar's answer does not carry, which is reported as unknown
+  and never as fine.
+
+It exits 0 with nothing flagged and 2 with something, as `plan` does for changes, so a
+scheduled workflow can gate on it. It needs `GANDI_PERSONAL_ACCESS_TOKEN` and no other
+token, and it never writes: turning auto-renew on is a purchase, and yours to make.
+
 ## Releases
 
 A release carries one archive per platform, `dnsctl_<version>_<os>_<arch>.tar.gz`, for
@@ -218,3 +252,4 @@ just do release --local --dry-run
 | `internal/zones` | Reads and validates the zones file. |
 | `internal/desec`, `internal/gandi` | The two API clients, each the slice of its API the tool uses. |
 | `internal/reconcile` | Computes the plan and applies it. |
+| `internal/domains` | Judges each domain's registration. |
