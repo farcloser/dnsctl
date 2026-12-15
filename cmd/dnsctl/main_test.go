@@ -400,7 +400,9 @@ func TestUsageNamesTheTokenVariables(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 
-	_ = run(t.Context(), environment{}.lookup, []string{"--help"}, &out, &errOut)
+	if code := run(t.Context(), environment{}.lookup, []string{"--help"}, &out, &errOut); code != exitOK {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
 
 	for _, want := range []string{envDesec, envDesecCreate, envGandi, fileSuffix} {
 		if !strings.Contains(out.String(), want) {
@@ -484,5 +486,38 @@ func TestAHeldZonePlansItsOwnStep(t *testing.T) {
 	if code != exitOK || !strings.Contains(stdout, "No changes.") ||
 		!strings.Contains(stdout, "phase unsigned withdraws it") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+// --help prints the usage and ends the run there, with no error and
+// status 0, wherever it is on the line: the command named beside it does
+// not run. check and version stand for apply here, which would write.
+func TestHelpEndsTheRun(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "zones.yaml")
+	if err := os.WriteFile(path, []byte(zonesFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"--help"},
+		{"plan", "--help"},
+		{"apply", "--help"},
+		{"check", path, "--help"},
+		{"check", "--help", path},
+		{"version", "--help"},
+		{"--help", "version"},
+	} {
+		var out, errOut bytes.Buffer
+
+		code := run(t.Context(), environment{}.lookup, args, &out, &errOut)
+		if code != exitOK || errOut.Len() != 0 || !strings.Contains(out.String(), "Usage: dnsctl") {
+			t.Errorf("%v: exit %d, stderr %q, stdout %q", args, code, errOut.String(), out.String())
+		}
+
+		if strings.Contains(out.String(), "valid, zones") || strings.Contains(out.String(), version+"\n") {
+			t.Errorf("%v: the command ran after its help:\n%s", args, out.String())
+		}
 	}
 }

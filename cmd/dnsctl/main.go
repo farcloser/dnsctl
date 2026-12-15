@@ -235,12 +235,23 @@ func (cmd *applyCommand) Run(ctx context.Context, root *rootCommand) error {
 func run(ctx context.Context, env func(string) string, args []string, stdout, stderr io.Writer) int {
 	root := rootCommand{out: stdout, env: env}
 
+	// kong ends a run by calling its exit function, after printing the
+	// usage for --help. A test calls run, so the function cannot end the
+	// process: it records the status, and run returns it as soon as the
+	// parse is back. Were it ignored, kong would read the rest of the line
+	// and the command on it would run: apply with --help would apply.
+	exit := -1
+
 	parser, err := kong.New(&root,
 		kong.Name("dnsctl"),
 		kong.Description(description),
 		kong.UsageOnError(),
 		kong.Writers(stdout, stderr),
-		kong.Exit(func(int) {}),
+		kong.Exit(func(code int) {
+			if exit < 0 {
+				exit = code
+			}
+		}),
 		kong.BindTo(ctx, (*context.Context)(nil)),
 	)
 	if err != nil {
@@ -250,6 +261,11 @@ func run(ctx context.Context, env func(string) string, args []string, stdout, st
 	}
 
 	kctx, err := parser.Parse(args)
+
+	if exit >= 0 {
+		return exit
+	}
+
 	if err != nil {
 		parser.Errorf("%s", err)
 
