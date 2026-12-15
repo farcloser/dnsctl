@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +38,12 @@ type fakes struct {
 	elsewhere bool
 	// registration is the domain as the registrar answers it, JSON.
 	registration string
+	// tokens is the account's tokens as deSEC lists them, JSON. Each has
+	// the one default policy, which denies write.
+	tokens string
+	// created counts the tokens made: each creation is answered with an
+	// error, the token made all the same.
+	created atomic.Int32
 }
 
 // The tokens the fakes answer to, and nothing else: a token read wrong, a
@@ -43,14 +51,47 @@ type fakes struct {
 const (
 	routineToken   = "routine-token"
 	registrarToken = "registrar-token"
+	adminToken     = "admin-token"
 )
+
+// admin is deSEC as the token that may manage tokens sees it, read-only.
+func (f *fakes) admin(w http.ResponseWriter, r *http.Request, path string) {
+	switch {
+	case r.Method == http.MethodPost && path == "auth/tokens/":
+		// The token is made, and the answer that carries its secret lost.
+		f.created.Add(1)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	case r.Method != http.MethodGet:
+		http.Error(w, r.Method+" "+path, http.StatusNotFound)
+	case path == "auth/tokens/" && f.created.Load() > 0:
+		made := make([]desec.Token, f.created.Load())
+		for i := range made {
+			made[i] = desec.Token{ID: fmt.Sprintf("made-%d", i+1), Name: "infra-plan"}
+		}
+
+		_ = json.NewEncoder(w).Encode(made)
+	case path == "auth/tokens/":
+		_, _ = w.Write([]byte(f.tokens))
+	case strings.HasSuffix(path, "/policies/rrsets/"):
+		_, _ = w.Write([]byte(`[{"id": "p", "domain": null, "subname": null, "type": null, "perm_write": false}]`))
+	case path == "domains/example.org/":
+		_ = json.NewEncoder(w).Encode(desec.Domain{Name: "example.org"})
+	default:
+		http.Error(w, r.Method+" "+path, http.StatusNotFound)
+	}
+}
 
 func (f *fakes) desec(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
 
 	switch {
+	case r.Header.Get("Authorization") == "Token "+adminToken && f.tokens != "":
+		f.admin(w, r, path)
 	case r.Header.Get("Authorization") != "Token "+routineToken:
 		http.Error(w, "bad token", http.StatusUnauthorized)
+	case strings.HasPrefix(path, "auth/"):
+		// The routine token may not manage tokens.
+		http.Error(w, "no right", http.StatusForbidden)
 	case r.Method == http.MethodGet && path == "domains/example.org/rrsets/":
 		_ = json.NewEncoder(w).Encode(f.rrsets)
 	case r.Method == http.MethodGet && path == "domains/example.org/":
@@ -594,6 +635,98 @@ func TestDomainsFailures(t *testing.T) {
 		code, stdout, stderr := commandWith(t, &fakes{}, tc.env, tc.command, zonesFile)
 		if code != exitError || !strings.Contains(stderr, tc.want) || stdout != "" {
 			t.Errorf("%s: exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+}
+
+const tokensFile = zonesFile + `
+tokens:
+  plan: infra-plan
+`
+
+// The command's own client retries a request that fails, and a creation is
+// not one to make twice: deSEC made the token, the answer was lost, and the
+// run says which token nobody holds the secret of, having made no second.
+func TestTokensApplyCreatesATokenOnce(t *testing.T) {
+	t.Parallel()
+
+	f := &fakes{tokens: `[]`}
+	dir := t.TempDir()
+
+	code, stdout, stderr := commandWith(
+		t, f, environment{envDesecAdmin: adminToken}, "tokens apply --secrets-dir="+dir, tokensFile,
+	)
+	if code != exitError || f.created.Load() != 1 ||
+		!strings.Contains(stderr, "deSEC made it (id made-1) and its answer") {
+		t.Fatalf("exit %d after %d creations, stdout %q, stderr %q", code, f.created.Load(), stdout, stderr)
+	}
+
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Fatalf("a secret file is left for a secret that never arrived: %v", left[0].Name())
+	}
+}
+
+// The tokens commands read the admin token and no other, and end as plan
+// and apply do: 0 with nothing to change, 2 with something, 1 when the plan
+// is refused or cannot be made.
+func TestTokensCommands(t *testing.T) {
+	t.Parallel()
+
+	env := environment{envDesecAdmin: adminToken}
+
+	for name, tc := range map[string]struct {
+		env     environment
+		tokens  string
+		file    string
+		command string
+		code    int
+		stdout  string
+		stderr  string
+	}{
+		"as the file implies": {
+			env: env, tokens: `[{"id": "1", "name": "infra-plan"}, {"id": "2", "name": "another"}]`,
+			file: tokensFile, command: "tokens plan", code: exitOK,
+			stdout: "1 token in the account not named in the file: not looked at.\nNo changes.\n",
+		},
+		"a token to create": {
+			env: env, tokens: `[]`, file: tokensFile, command: "tokens plan", code: exitChanges,
+			stdout: "  + the token itself, its secret written to desec-plan.token\n",
+		},
+		"a token to create and nowhere for its secret": {
+			env: env, tokens: `[]`, file: tokensFile, command: "tokens apply", code: exitError,
+			stderr: "no directory is given to put its secret in (--secrets-dir)",
+		},
+		"a refused plan": {
+			env: env, tokens: `[{"id": "1", "name": "infra-plan", "perm_manage_tokens": true}]`,
+			file: tokensFile, command: "tokens plan", code: exitError,
+			stdout: "  ! refused: it may manage tokens", stderr: "plan refused: requirements failed: token infra-plan",
+		},
+		"a refused plan is not applied": {
+			env: env, tokens: `[{"id": "1", "name": "infra-plan", "perm_manage_tokens": true}]`,
+			file: tokensFile, command: "tokens apply", code: exitError, stderr: "plan refused",
+		},
+		"no admin token": {
+			env: environment{envDesec: routineToken, envGandi: registrarToken}, tokens: `[]`,
+			file: tokensFile, command: "tokens plan", code: exitError,
+			stderr: "DESEC_ADMIN_TOKEN is not set, nor DESEC_ADMIN_TOKEN_FILE",
+		},
+		"a token that may not manage tokens": {
+			env: environment{envDesecAdmin: routineToken}, tokens: `[]`,
+			file: tokensFile, command: "tokens plan", code: exitError,
+			stderr: "the token given must be one that may manage tokens",
+		},
+		"a file that names no token": {
+			env: env, tokens: `[]`, file: zonesFile, command: "tokens plan", code: exitError,
+			stderr: "the zones file names no token",
+		},
+	} {
+		code, stdout, stderr := commandWith(t, &fakes{tokens: tc.tokens}, tc.env, tc.command, tc.file)
+		if code != tc.code || !strings.Contains(stdout, tc.stdout) || !strings.Contains(stderr, tc.stderr) {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+
+		if strings.Contains(stdout+stderr, adminToken) || strings.Contains(stdout+stderr, routineToken) {
+			t.Errorf("%s: the output carries a token: %q %q", name, stdout, stderr)
 		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 const (
 	envDesec       = "DESEC_API_TOKEN"
 	envDesecCreate = "DESEC_CREATE_TOKEN"
+	envDesecAdmin  = "DESEC_ADMIN_TOKEN"
 	envGandi       = "GANDI_PERSONAL_ACCESS_TOKEN"
 	fileSuffix     = "_FILE"
 )

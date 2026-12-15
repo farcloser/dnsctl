@@ -14,6 +14,8 @@ dnsctl check zones.yaml    # load and validate the file; no token, no network
 dnsctl plan zones.yaml     # print every change apply would make
 dnsctl apply zones.yaml    # make them
 dnsctl domains zones.yaml  # report each domain's registration at the registrar
+dnsctl tokens plan zones.yaml   # show how the deSEC tokens the file names differ from what its zones imply
+dnsctl tokens apply zones.yaml  # set them, and create those the account lacks
 dnsctl version
 ```
 
@@ -29,7 +31,8 @@ from its variable, or from the file named by the same variable with `_FILE` appe
 |----------|------|
 | `DESEC_API_TOKEN` | A deSEC token restricted to the zones in the file. `plan` and `apply` need it. |
 | `DESEC_CREATE_TOKEN` | A deSEC token whose only right is to create domains. `apply` needs it when a zone in the file does not exist yet; `plan` reports the creation without it. |
-| `GANDI_PERSONAL_ACCESS_TOKEN` | A Gandi personal access token with domain management. `plan` and `apply` need it. |
+| `GANDI_PERSONAL_ACCESS_TOKEN` | A Gandi personal access token with domain management. `plan`, `apply` and `domains` need it. |
+| `DESEC_ADMIN_TOKEN` | A deSEC token that may manage tokens. Only `tokens plan` and `tokens apply` read it. It can give itself every right the account has: keep it out of every workflow, and give it to no other run. |
 
 The creation token is used for one call, creating a zone, and nothing else ever carries
 that right. Set it for the apply that creates a zone and leave it out of every other run.
@@ -187,6 +190,93 @@ dig +norecurse NS example.world @<one of them>          # the delegation, and it
 Between `unsigned` and the end of the move the zone is not signed: resolvers treat it as
 any unsigned zone.
 
+## The deSEC tokens
+
+The rights of the tokens above are part of what the file means: "restricted to the zones
+in the file" is a set of policies at deSEC, and made by hand it drifts from the file. The
+file names the tokens its runs use, one a role, each by the name it has in the account:
+
+```yaml
+tokens:
+  plan: infra-plan       # the DESEC_API_TOKEN of a plan
+  apply: infra-apply     # the DESEC_API_TOKEN of an apply
+  create: infra-create   # the DESEC_CREATE_TOKEN
+```
+
+What a role may do is not in the file. It follows from the zones:
+
+| Role | Rights |
+|------|--------|
+| `plan` | Reads. A default policy that denies write, and no other policy. |
+| `apply` | Writes the record sets of the zones in the file: the same default policy, and a policy that grants write on each zone. |
+| `create` | Creates a zone and writes nothing: the right to create domains, and the default policy that denies write. |
+
+None may delete a domain or manage tokens. `dnsctl tokens plan` reads the account with
+`DESEC_ADMIN_TOKEN` and prints every difference; `dnsctl tokens apply` makes the changes:
+
+```
+token infra-apply, for apply
+  - right: delete domains
+  + policy: write on zone example.org
+  = policy: write on zone example.net waits for the zone: deSEC does not hold it yet, and a policy can name only a zone that exists. Run this again after the apply that creates it
+2 tokens in the account not named in the file: not looked at.
+```
+
+A role left out of the file is a token `dnsctl` does not look at.
+
+**Only the tokens the file names are looked at, and none is ever deleted.** There is no
+file of every zone: another file has its own zones and its own tokens, and its tokens
+are not this file's to judge. So a token belongs to one file. Two files that named the
+same token would each take the other's zones away from it.
+
+Two plans are refused, with a `! refused:` line, exit 1 and nothing written:
+
+- **A policy the file does not imply** on one of its tokens: write on a zone that is not
+  in the file, or a policy on one name or one type. It was given by hand, or by another
+  file. `--prune`, on `plan` and `apply`, removes such policies; nothing else does.
+- **A token that may manage tokens** named for a role. It is the account's root under a
+  role's name, and it may be the token the run is made with: take the right away by
+  hand, or name another token. The same goes for a token deSEC no longer takes, its
+  maximum age or unused period passed, and for a name two tokens of the account carry.
+
+`tokens apply` tightens a token before it widens it: rights are taken away and policies
+set to deny or removed before anything is granted, in the order deSEC's rule asks for
+(the policy that names the most of a record set answers for it, so a policy that denies
+is removed only after the broader one that grants). A run that stops between two requests
+leaves a token no wider than both what it was and what the file makes it.
+
+deSEC returns a token's secret once, when it creates the token. `tokens apply` writes it
+to a file of its own in the directory `--secrets-dir` names (`desec-plan.token`,
+`desec-apply.token`, `desec-create.token`, mode 0600), prints it nowhere, never writes
+over a file that is there, and creates nothing when no directory is given. Name a
+directory that is in no repository. Move each secret where its runs read it, then delete
+the file:
+
+```bash
+gh secret set DESEC_API_TOKEN < desec-apply.token
+```
+
+A token is created with no right, and writes anywhere until its default policy is made,
+the request after: deSEC has no way to make both at once, and by then the secret is in
+its file and nowhere else. The creation is asked of deSEC once and never retried, a
+name being a label there: a second request would make a second token. When it fails,
+`tokens apply` reads the account again and says what is left: nothing, or a token deSEC
+made whose answer, and so whose secret, did not arrive. That token is named by its id:
+delete it at deSEC and run again, or the next run takes it for the role's.
+
+`dnsctl` does not rotate a token and does not set its maximum age, its unused period or
+the addresses it may come from: those stay as you set them.
+
+### A new zone takes three runs
+
+deSEC lets a policy name only a zone the account holds, so the apply token cannot be
+given write on a zone before it exists:
+
+1. `dnsctl apply` creates the zone, with the creation token, and then fails to write its
+   record sets: the apply token has no policy for it yet.
+2. `dnsctl tokens apply` gives the apply token write on the new zone.
+3. `dnsctl apply` writes the record sets, and goes on from there.
+
 ## The registrations
 
 A zone is served only while its domain is registered and delegated. A registration that
@@ -253,3 +343,4 @@ just do release --local --dry-run
 | `internal/desec`, `internal/gandi` | The two API clients, each the slice of its API the tool uses. |
 | `internal/reconcile` | Computes the plan and applies it. |
 | `internal/domains` | Judges each domain's registration. |
+| `internal/tokens` | Computes what the deSEC tokens the file names should be, and sets them. |
