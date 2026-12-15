@@ -35,10 +35,19 @@ type fakes struct {
 	elsewhere bool
 }
 
+// The tokens the fakes answer to, and nothing else: a token read wrong, a
+// newline kept from its file say, is a 401.
+const (
+	routineToken   = "routine-token"
+	registrarToken = "registrar-token"
+)
+
 func (f *fakes) desec(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
 
 	switch {
+	case r.Header.Get("Authorization") != "Token "+routineToken:
+		http.Error(w, "bad token", http.StatusUnauthorized)
 	case r.Method == http.MethodGet && path == "domains/example.org/rrsets/":
 		_ = json.NewEncoder(w).Encode(f.rrsets)
 	case r.Method == http.MethodGet && path == "domains/example.org/":
@@ -52,6 +61,8 @@ func (f *fakes) gandi(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v5/domain/domains/example.org/")
 
 	switch {
+	case r.Header.Get("Authorization") != "Bearer "+registrarToken:
+		http.Error(w, "bad token", http.StatusUnauthorized)
 	case r.Method == http.MethodGet && path == "nameservers" && f.elsewhere:
 		_ = json.NewEncoder(w).Encode([]string{"ns-1.gandi.net", "ns-2.gandi.net"})
 	case r.Method == http.MethodGet && path == "nameservers":
@@ -72,8 +83,24 @@ func plan(t *testing.T, f *fakes) (code int, stdout, stderr string) {
 	return command(t, f, "plan", zonesFile)
 }
 
-// command runs plan or apply on a zones file against the fakes.
+// environment is a process environment of a test's own: the tests then
+// share nothing and run in parallel.
+type environment map[string]string
+
+func (e environment) lookup(name string) string { return e[name] }
+
+// command runs plan or apply on a zones file against the fakes, the two
+// tokens in their variables.
 func command(t *testing.T, f *fakes, name, file string) (code int, stdout, stderr string) {
+	t.Helper()
+
+	return commandWith(t, f, environment{envDesec: routineToken, envGandi: registrarToken}, name, file)
+}
+
+// commandWith is command in the environment given.
+func commandWith(
+	t *testing.T, f *fakes, env environment, name, file string,
+) (code int, stdout, stderr string) {
 	t.Helper()
 
 	ds := httptest.NewServer(http.HandlerFunc(f.desec))
@@ -89,11 +116,7 @@ func command(t *testing.T, f *fakes, name, file string) (code int, stdout, stder
 
 	var out, errOut bytes.Buffer
 
-	// Tokens as flags, not environment: the tests then share nothing and
-	// run in parallel.
-	code = run(t.Context(), []string{
-		"--desec-token", "routine",
-		"--gandi-token", "gandi",
+	code = run(t.Context(), env.lookup, []string{
 		"--desec-base-url", ds.URL + "/api/v1/",
 		"--gandi-base-url", gs.URL + "/v5/domain/",
 		name, path,
@@ -137,7 +160,7 @@ func TestUsageErrorExitsOne(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := run(t.Context(), []string{"--no-such-flag"}, &stdout, &stderr)
+	code := run(t.Context(), environment{}.lookup, []string{"--no-such-flag"}, &stdout, &stderr)
 
 	if code != exitError {
 		t.Fatalf("exit %d", code)
@@ -158,7 +181,7 @@ func TestCheckAcceptsAValidFile(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 
-	code := run(t.Context(), []string{"check", path}, &out, &errOut)
+	code := run(t.Context(), environment{}.lookup, []string{"check", path}, &out, &errOut)
 	if code != exitOK {
 		t.Fatalf("exit %d, stderr %q", code, errOut.String())
 	}
@@ -180,7 +203,7 @@ func TestCheckRejectsAnInvalidFile(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 
-	code := run(t.Context(), []string{"check", path}, &out, &errOut)
+	code := run(t.Context(), environment{}.lookup, []string{"check", path}, &out, &errOut)
 	if code != exitError {
 		t.Fatalf("exit %d, stdout %q", code, out.String())
 	}
@@ -200,13 +223,195 @@ func TestPlanWithoutTokensIsRefused(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 
-	code := run(t.Context(), []string{"plan", path}, &out, &errOut)
+	code := run(t.Context(), environment{}.lookup, []string{"plan", path}, &out, &errOut)
 	if code != exitError {
 		t.Fatalf("exit %d, stdout %q", code, out.String())
 	}
 
-	if !strings.Contains(errOut.String(), "DESEC_API_TOKEN is not set") {
+	if !strings.Contains(errOut.String(), "DESEC_API_TOKEN is not set, nor DESEC_API_TOKEN_FILE") {
 		t.Fatalf("stderr %q", errOut.String())
+	}
+}
+
+// tokenFile writes content to a file of its own and returns the path.
+func tokenFile(t *testing.T, content string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+// A token is read from the file its _FILE variable names, less the newline
+// a file ends with: the fakes answer 401 to anything but the exact token.
+// One token from a file and the other from its variable is the same run.
+func TestTokensAreReadFromFiles(t *testing.T) {
+	t.Parallel()
+
+	for name, env := range map[string]environment{
+		"both from files": {
+			envDesec + fileSuffix: tokenFile(t, routineToken+"\n"),
+			envGandi + fileSuffix: tokenFile(t, registrarToken+"\r\n"),
+		},
+		"no newline": {
+			envDesec + fileSuffix: tokenFile(t, routineToken),
+			envGandi + fileSuffix: tokenFile(t, registrarToken),
+		},
+		"one of each": {
+			envDesec:              routineToken,
+			envGandi + fileSuffix: tokenFile(t, registrarToken+"\n"),
+		},
+	} {
+		f := &fakes{
+			rrsets: []desec.RRset{{Subname: "www", Type: "CNAME", TTL: 3600, Records: []string{"site.pages.dev."}}},
+		}
+
+		code, stdout, stderr := commandWith(t, f, env, "plan", zonesFile)
+		if code != exitOK {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+}
+
+// What a token variable or file may not be, each refused before either
+// service is asked anything, in words that name the variable and carry
+// nothing the environment held: not the token, and not the path either,
+// which is a token when one was put where the path goes.
+func TestBadTokenSourcesAreRefused(t *testing.T) {
+	t.Parallel()
+
+	const secret = "sekrit-value"
+
+	missing := filepath.Join(t.TempDir(), "absent")
+
+	for name, tc := range map[string]struct {
+		env  environment
+		want string
+	}{
+		"variable and file": {
+			env:  environment{envDesec: secret, envDesec + fileSuffix: tokenFile(t, secret)},
+			want: "DESEC_API_TOKEN and DESEC_API_TOKEN_FILE are both set",
+		},
+		"file missing": {
+			env:  environment{envDesec + fileSuffix: missing},
+			want: "DESEC_API_TOKEN_FILE: failed to read resource: ",
+		},
+		"a token where the path goes": {
+			env:  environment{envDesec + fileSuffix: secret},
+			want: "DESEC_API_TOKEN_FILE: failed to read resource: ",
+		},
+		"file empty": {
+			env:  environment{envDesec + fileSuffix: tokenFile(t, "\n")},
+			want: "DESEC_API_TOKEN_FILE: invalid argument: the file is empty",
+		},
+		"byte order mark": {
+			env:  environment{envDesec + fileSuffix: tokenFile(t, "\ufeff"+secret+"\n")},
+			want: "DESEC_API_TOKEN_FILE does not hold one token",
+		},
+		"no-break space": {
+			env:  environment{envDesec: secret + "\u00a0"},
+			want: "DESEC_API_TOKEN does not hold one token",
+		},
+		"a letter outside ASCII": {
+			env:  environment{envDesec: "sékrit-value"},
+			want: "DESEC_API_TOKEN does not hold one token",
+		},
+		"bytes that are not text": {
+			env:  environment{envDesec + fileSuffix: tokenFile(t, secret+"\xff\xfe")},
+			want: "DESEC_API_TOKEN_FILE does not hold one token",
+		},
+		"delete": {
+			env:  environment{envDesec: secret + "\x7f"},
+			want: "DESEC_API_TOKEN does not hold one token",
+		},
+		"file of two lines": {
+			env:  environment{envDesec + fileSuffix: tokenFile(t, secret+"\n"+secret+"\n")},
+			want: "DESEC_API_TOKEN_FILE does not hold one token",
+		},
+		"file too large": {
+			env:  environment{envDesec + fileSuffix: tokenFile(t, strings.Repeat(secret, 400))},
+			want: "DESEC_API_TOKEN_FILE: invalid argument: the file holds more than 4096 bytes",
+		},
+		"variable with a space": {
+			env:  environment{envDesec: secret + " " + secret},
+			want: "DESEC_API_TOKEN does not hold one token",
+		},
+		"the creation token's file": {
+			env: environment{
+				envDesec: routineToken, envGandi: registrarToken,
+				envDesecCreate + fileSuffix: missing,
+			},
+			want: "DESEC_CREATE_TOKEN_FILE: failed to read resource",
+		},
+		"the registrar's token": {
+			env:  environment{envDesec: routineToken},
+			want: "GANDI_PERSONAL_ACCESS_TOKEN is not set, nor GANDI_PERSONAL_ACCESS_TOKEN_FILE",
+		},
+	} {
+		// The fakes answer nothing: a request is a 404, and a different error.
+		code, stdout, stderr := commandWith(t, &fakes{}, tc.env, "plan", zonesFile)
+
+		if code != exitError || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%s: exit %d, stderr %q, want %q", name, code, stderr, tc.want)
+		}
+
+		if strings.Contains(stdout+stderr, secret) || strings.Contains(stdout+stderr, "sékrit") {
+			t.Errorf("%s: the output carries the token: %q %q", name, stdout, stderr)
+		}
+
+		for variable, value := range tc.env {
+			if strings.Contains(stdout+stderr, value) {
+				t.Errorf("%s: the output carries what %s held: %q %q", name, variable, stdout, stderr)
+			}
+		}
+	}
+}
+
+// A token is not a flag any more: the old flag is an unknown one, and its
+// value is not echoed back.
+func TestATokenIsNotAFlag(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"--desec-token", "sekrit-value", "version"},
+		{"--desec-token=sekrit-value", "version"},
+		{"--gandi-token=sekrit-value", "version"},
+		{"--desec-create-token=sekrit-value", "version"},
+	} {
+		var out, errOut bytes.Buffer
+
+		code := run(t.Context(), environment{}.lookup, args, &out, &errOut)
+		if code != exitError || !strings.Contains(errOut.String(), "unknown flag") {
+			t.Errorf("%v: exit %d, stderr %q", args, code, errOut.String())
+		}
+
+		if strings.Contains(out.String()+errOut.String(), "sekrit-value") {
+			t.Errorf("%v: the output carries the value: %q %q", args, out.String(), errOut.String())
+		}
+	}
+}
+
+// The usage names the three variables, since no flag does.
+func TestUsageNamesTheTokenVariables(t *testing.T) {
+	t.Parallel()
+
+	var out, errOut bytes.Buffer
+
+	if code := run(t.Context(), environment{}.lookup, []string{"--help"}, &out, &errOut); code != exitOK {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+
+	for _, want := range []string{envDesec, envDesecCreate, envGandi, fileSuffix} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the usage lacks %q:\n%s", want, out.String())
+		}
+	}
+
+	if strings.Contains(out.String(), "--desec-token") || strings.Contains(out.String(), "--gandi-token") {
+		t.Errorf("the usage still has a token flag:\n%s", out.String())
 	}
 }
 
@@ -215,7 +420,7 @@ func TestVersionPrintsTheStamp(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 
-	code := run(t.Context(), []string{"version"}, &out, &errOut)
+	code := run(t.Context(), environment{}.lookup, []string{"version"}, &out, &errOut)
 	if code != exitOK {
 		t.Fatalf("exit %d, stderr %q", code, errOut.String())
 	}
@@ -281,5 +486,38 @@ func TestAHeldZonePlansItsOwnStep(t *testing.T) {
 	if code != exitOK || !strings.Contains(stdout, "No changes.") ||
 		!strings.Contains(stdout, "phase unsigned withdraws it") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+// --help prints the usage and ends the run there, with no error and
+// status 0, wherever it is on the line: the command named beside it does
+// not run. check and version stand for apply here, which would write.
+func TestHelpEndsTheRun(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "zones.yaml")
+	if err := os.WriteFile(path, []byte(zonesFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"--help"},
+		{"plan", "--help"},
+		{"apply", "--help"},
+		{"check", path, "--help"},
+		{"check", "--help", path},
+		{"version", "--help"},
+		{"--help", "version"},
+	} {
+		var out, errOut bytes.Buffer
+
+		code := run(t.Context(), environment{}.lookup, args, &out, &errOut)
+		if code != exitOK || errOut.Len() != 0 || !strings.Contains(out.String(), "Usage: dnsctl") {
+			t.Errorf("%v: exit %d, stderr %q, stdout %q", args, code, errOut.String(), out.String())
+		}
+
+		if strings.Contains(out.String(), "valid, zones") || strings.Contains(out.String(), version+"\n") {
+			t.Errorf("%v: the command ran after its help:\n%s", args, out.String())
+		}
 	}
 }

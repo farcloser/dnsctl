@@ -20,7 +20,9 @@ dnsctl version
 `tofu plan -detailed-exitcode` does, so a workflow can gate on it. Any failure exits 1,
 a plan `apply` would refuse among them (below).
 
-Tokens come from the environment:
+Tokens come from the environment, never from a flag: an argument is in the process table
+for every user of the machine to read, and in the shell's history. Each token is read
+from its variable, or from the file named by the same variable with `_FILE` appended:
 
 | Variable | What |
 |----------|------|
@@ -29,7 +31,48 @@ Tokens come from the environment:
 | `GANDI_PERSONAL_ACCESS_TOKEN` | A Gandi personal access token with domain management. `plan` and `apply` need it. |
 
 The creation token is used for one call, creating a zone, and nothing else ever carries
-that right.
+that right. Set it for the apply that creates a zone and leave it out of every other run.
+
+A token file holds the token on one line, and the newline at its end is dropped. The path
+is anything that reads as a file, the descriptor of a shell's process substitution
+included, so a token need not be written to a disk at all. A variable and its `_FILE`
+both set is refused: one of the two is stale, and nothing says which.
+
+### Tokens from 1Password
+
+A token exported from a shell profile is inherited by every process that shell starts,
+for as long as the shell lives. Give it to the one `dnsctl` process instead. Both ways
+below use the [1Password CLI](https://www.1password.dev/cli/) and a
+secret reference, `op://<vault>/<item>/<field>`, in place of the token.
+
+[`op run`](https://www.1password.dev/cli/reference/commands/run/) resolves the references
+it finds in an env file and sets the tokens for the command it runs, and for nothing
+else. The file, `dnsctl.env` here, holds references, not tokens, so it can sit next to
+the zones file:
+
+```
+DESEC_API_TOKEN=op://<vault>/<item>/<field>
+GANDI_PERSONAL_ACCESS_TOKEN=op://<vault>/<item>/<field>
+```
+
+```bash
+op run --env-file=dnsctl.env -- dnsctl plan zones.yaml
+```
+
+`op run` also conceals a token it resolved wherever the command prints it.
+
+[`op read`](https://www.1password.dev/cli/reference/commands/read/) prints one secret, and
+a process substitution (bash, zsh) hands it over as a file. The token goes from `op` to
+`dnsctl` through a pipe: it is in no argument, no environment and no file on a disk.
+
+```bash
+DESEC_API_TOKEN_FILE=<(op read 'op://<vault>/<item>/<field>') \
+GANDI_PERSONAL_ACCESS_TOKEN_FILE=<(op read 'op://<vault>/<item>/<field>') \
+  dnsctl plan zones.yaml
+```
+
+The creation token comes the same way, as one more line of the env file or one more
+`DESEC_CREATE_TOKEN_FILE=<(op read …)`, on the run that creates a zone.
 
 ## The zones file
 

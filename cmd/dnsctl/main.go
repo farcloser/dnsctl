@@ -3,8 +3,8 @@
 // plan reads both and prints every change; apply makes them. A zone's phase
 // in the file holds apply at one step of its move, and a plan that would
 // move a delegation under another signer's published key is refused by
-// both. Tokens come from the environment: DESEC_API_TOKEN and
-// GANDI_PERSONAL_ACCESS_TOKEN.
+// both. Tokens come from the environment, each in a variable of its own or
+// in a file a variable names, and never from a flag (tokens.go).
 package main
 
 import (
@@ -44,24 +44,37 @@ const (
 	maxBackoff        = time.Minute
 )
 
+// description is the head of the usage text. The tokens are in it because
+// no flag carries them, so nothing else in the usage would name them.
+const description = `Make deSEC and the registrar match the zones file.
+
+Tokens come from the environment, never from a flag. Each is read from its variable, or from the file named by the same variable with ` + fileSuffix + ` appended:
+
+  ` + envDesec + `
+      deSEC token, restricted to the zones in the file.
+  ` + envDesecCreate + `
+      deSEC token whose only right is to create domains. apply needs
+      it when a zone in the file does not exist yet.
+  ` + envGandi + `
+      Gandi personal access token with domain management.`
+
 // version is stamped by the build (-X main.version): the tag on a release,
 // `git describe` on a development build.
 var version = "dev"
 
 type rootCommand struct {
-	DesecToken       string `env:"DESEC_API_TOKEN"                      help:"deSEC token, restricted to the zones in the file."`
-	DesecCreateToken string `env:"DESEC_CREATE_TOKEN"                   help:"deSEC token whose only right is to create domains; apply needs it when a zone in the file does not exist yet, plan reports the creation without it."`
-	GandiToken       string `env:"GANDI_PERSONAL_ACCESS_TOKEN"          help:"Gandi personal access token with domain management."`
-	DesecBaseURL     string `default:"https://desec.io/api/v1/"         help:"deSEC API base."                                                                                                                                     hidden:""`
-	GandiBaseURL     string `default:"https://api.gandi.net/v5/domain/" help:"Gandi domain API base."                                                                                                                              hidden:""`
+	DesecBaseURL string `default:"https://desec.io/api/v1/"         help:"deSEC API base."        hidden:""`
+	GandiBaseURL string `default:"https://api.gandi.net/v5/domain/" help:"Gandi domain API base." hidden:""`
 
 	Check   checkCommand   `cmd:"" help:"Load and validate the zones file. No token and no network."`
 	Plan    planCommand    `cmd:"" help:"Show what apply would change. Exit 2 when something would, 1 when apply would refuse it."`
 	Apply   applyCommand   `cmd:"" help:"Make deSEC and the registrar match the zones file."`
 	Version versionCommand `cmd:"" help:"Print the version."`
 
-	// Where the plan is written; unexported, so kong leaves it alone.
+	// Where the plan is written, and where the tokens are looked up;
+	// unexported, so kong leaves them alone.
 	out io.Writer
+	env func(string) string
 }
 
 type checkCommand struct {
@@ -94,20 +107,29 @@ func transportOptions(legacyTLS bool) transporter.Options {
 }
 
 func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
-	// Not kong's required: check runs without them.
-	if root.DesecToken == "" {
-		return nil, fmt.Errorf("%w: DESEC_API_TOKEN is not set", fault.ErrMissingRequirements)
+	// Read here, not while parsing: check runs without them.
+	routine, err := root.required(envDesec)
+	if err != nil {
+		return nil, err
 	}
 
-	if root.GandiToken == "" {
-		return nil, fmt.Errorf("%w: GANDI_PERSONAL_ACCESS_TOKEN is not set", fault.ErrMissingRequirements)
+	// apply needs this one only for a zone that does not exist yet, and
+	// says so then.
+	create, err := root.token(envDesecCreate)
+	if err != nil {
+		return nil, err
+	}
+
+	registrar, err := root.required(envGandi)
+	if err != nil {
+		return nil, err
 	}
 
 	// deSEC speaks TLS 1.3 and takes the process default: 1.3, hybrid
 	// post-quantum key exchange only.
 	desecClient, err := desec.New(
 		transporter.NewClient(transportOptions(false)),
-		root.DesecBaseURL, root.DesecToken, root.DesecCreateToken,
+		root.DesecBaseURL, routine, create,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("deSEC client: %w", err)
@@ -118,7 +140,7 @@ func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
 	// 1.2, so this one client gets Go's default TLS. Nothing else does.
 	gandiClient, err := gandi.New(
 		transporter.NewClient(transportOptions(true)),
-		root.GandiBaseURL, root.GandiToken,
+		root.GandiBaseURL, registrar,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("Gandi client: %w", err)
@@ -206,18 +228,30 @@ func (cmd *applyCommand) Run(ctx context.Context, root *rootCommand) error {
 }
 
 // run parses args and runs the command, writing the plan to stdout and
-// usage to stderr, and returns the exit status. The context is bound to
+// usage to stderr, and returns the exit status. env is where the tokens
+// are looked up, the process environment outside a test. The context is bound to
 // the interface type the Run methods take; kong binds by concrete type
 // otherwise, and the one app.Main hands out is not context.Context.
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	root := rootCommand{out: stdout}
+func run(ctx context.Context, env func(string) string, args []string, stdout, stderr io.Writer) int {
+	root := rootCommand{out: stdout, env: env}
+
+	// kong ends a run by calling its exit function, after printing the
+	// usage for --help. A test calls run, so the function cannot end the
+	// process: it records the status, and run returns it as soon as the
+	// parse is back. Were it ignored, kong would read the rest of the line
+	// and the command on it would run: apply with --help would apply.
+	exit := -1
 
 	parser, err := kong.New(&root,
 		kong.Name("dnsctl"),
-		kong.Description("Make deSEC and the registrar match the zones file."),
+		kong.Description(description),
 		kong.UsageOnError(),
 		kong.Writers(stdout, stderr),
-		kong.Exit(func(int) {}),
+		kong.Exit(func(code int) {
+			if exit < 0 {
+				exit = code
+			}
+		}),
 		kong.BindTo(ctx, (*context.Context)(nil)),
 	)
 	if err != nil {
@@ -227,6 +261,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	kctx, err := parser.Parse(args)
+
+	if exit >= 0 {
+		return exit
+	}
+
 	if err != nil {
 		parser.Errorf("%s", err)
 
@@ -252,7 +291,7 @@ func main() {
 	// however run ends, and exits with the status an ExitError asks for,
 	// silently: the changes status is 2, and every message is already printed.
 	app.Main(&app.Options{Name: "dnsctl", Version: version}, func(ctx context.Context) error {
-		if code := run(ctx, os.Args[1:], os.Stdout, os.Stderr); code != exitOK {
+		if code := run(ctx, os.Getenv, os.Args[1:], os.Stdout, os.Stderr); code != exitOK {
 			return shutdown.ExitError(code)
 		}
 
