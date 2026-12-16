@@ -22,18 +22,22 @@ import (
 	"github.com/mycophonic/primordium/network/transporter"
 
 	"github.com/farcloser/dnsctl/internal/desec"
+	"github.com/farcloser/dnsctl/internal/domains"
 	"github.com/farcloser/dnsctl/internal/gandi"
 	"github.com/farcloser/dnsctl/internal/reconcile"
 	"github.com/farcloser/dnsctl/internal/zones"
 )
 
 // Exit statuses: plan says whether anything would change the way
-// `tofu plan -detailed-exitcode` does, so a workflow can gate on it.
+// `tofu plan -detailed-exitcode` does, so a workflow can gate on it, and
+// domains says the same way whether anything needs a look.
 const (
 	exitOK      = 0
 	exitError   = 1
 	exitChanges = 2
 )
+
+const hoursPerDay = 24
 
 // deSEC allows two record-set writes per second per zone, and both
 // services answer 429 with Retry-After, which the transport honours.
@@ -69,6 +73,7 @@ type rootCommand struct {
 	Check   checkCommand   `cmd:"" help:"Load and validate the zones file. No token and no network."`
 	Plan    planCommand    `cmd:"" help:"Show what apply would change. Exit 2 when something would, 1 when apply would refuse it."`
 	Apply   applyCommand   `cmd:"" help:"Make deSEC and the registrar match the zones file."`
+	Domains domainsCommand `cmd:"" help:"Report each domain's registration at the registrar: its end, auto-renew, the transfer lock. Reads only. Exit 2 when something needs a look."`
 	Version versionCommand `cmd:"" help:"Print the version."`
 
 	// Where the plan is written, and where the tokens are looked up;
@@ -89,9 +94,19 @@ type applyCommand struct {
 	Zones string `arg:"" help:"The zones file." type:"existingfile"`
 }
 
+type domainsCommand struct {
+	Zones string `arg:""       help:"The zones file."                                      type:"existingfile"`
+	Days  int    `default:"30" help:"Flag a registration that ends within this many days."`
+}
+
 type versionCommand struct{}
 
-var errChanges = errors.New("changes pending")
+// The two ways a run ends with exitChanges, each after printing what it
+// found: a plan with changes, and a report with something flagged.
+var (
+	errChanges = errors.New("changes pending")
+	errFlagged = errors.New("something to look at")
+)
 
 // transportOptions is one client's rate limit and retry policy; each
 // service gets a client of its own so its TLS can differ.
@@ -106,8 +121,26 @@ func transportOptions(legacyTLS bool) transporter.Options {
 	}
 }
 
+// registrar returns the Gandi client. The token is read here, not while
+// parsing: check runs without it.
+func (root *rootCommand) registrar() (*gandi.Client, error) {
+	token, err := root.required(envGandi)
+	if err != nil {
+		return nil, err
+	}
+
+	// api.gandi.net refuses a TLS 1.3 handshake ("protocol version not
+	// supported", the server's alert, on every attempt) and answers at
+	// 1.2, so this one client gets Go's default TLS. Nothing else does.
+	client, err := gandi.New(transporter.NewClient(transportOptions(true)), root.GandiBaseURL, token)
+	if err != nil {
+		return nil, fmt.Errorf("Gandi client: %w", err)
+	}
+
+	return client, nil
+}
+
 func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
-	// Read here, not while parsing: check runs without them.
 	routine, err := root.required(envDesec)
 	if err != nil {
 		return nil, err
@@ -120,7 +153,7 @@ func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
 		return nil, err
 	}
 
-	registrar, err := root.required(envGandi)
+	gandiClient, err := root.registrar()
 	if err != nil {
 		return nil, err
 	}
@@ -133,17 +166,6 @@ func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
 	)
 	if err != nil {
 		return nil, fmt.Errorf("deSEC client: %w", err)
-	}
-
-	// api.gandi.net refuses a TLS 1.3 handshake ("protocol version not
-	// supported", the server's alert, on every attempt) and answers at
-	// 1.2, so this one client gets Go's default TLS. Nothing else does.
-	gandiClient, err := gandi.New(
-		transporter.NewClient(transportOptions(true)),
-		root.GandiBaseURL, registrar,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("Gandi client: %w", err)
 	}
 
 	return &reconcile.Reconciler{DeSEC: desecClient, Gandi: gandiClient}, nil
@@ -205,6 +227,37 @@ func (cmd *planCommand) Run(ctx context.Context, root *rootCommand) error {
 
 	if !plan.Empty() {
 		return errChanges
+	}
+
+	return nil
+}
+
+// Run needs the registrar's token and no other: the report asks deSEC
+// nothing.
+func (cmd *domainsCommand) Run(ctx context.Context, root *rootCommand) error {
+	cfg, err := zones.Load(cmd.Zones)
+	if err != nil {
+		return fmt.Errorf("zones file: %w", err)
+	}
+
+	if cmd.Days < 0 {
+		return fmt.Errorf("%w: --days is %d", fault.ErrInvalidArgument, cmd.Days)
+	}
+
+	client, err := root.registrar()
+	if err != nil {
+		return err
+	}
+
+	report, err := domains.Check(ctx, client, cfg, time.Now(), time.Duration(cmd.Days)*hoursPerDay*time.Hour)
+	if err != nil {
+		return fmt.Errorf("reading the registrations: %w", err)
+	}
+
+	report.Write(root.out)
+
+	if report.Flagged() > 0 {
+		return errFlagged
 	}
 
 	return nil
@@ -277,7 +330,7 @@ func run(ctx context.Context, env func(string) string, args []string, stdout, st
 	switch {
 	case err == nil:
 		return exitOK
-	case errors.Is(err, errChanges):
+	case errors.Is(err, errChanges), errors.Is(err, errFlagged):
 		return exitChanges
 	default:
 		fmt.Fprintln(stderr, "dnsctl:", err)

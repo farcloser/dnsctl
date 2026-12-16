@@ -1,5 +1,6 @@
 // Package gandi is the slice of Gandi's domain API the tool uses: a
-// domain's nameserver delegation and the DNSSEC keys published for it.
+// domain's nameserver delegation, the DNSSEC keys published for it, and
+// the state of its registration.
 package gandi
 
 import (
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/mycophonic/primordium/fault"
 )
@@ -52,6 +54,30 @@ func (k Key) Matches(s KeySpec) bool {
 	return k.Algorithm == s.Algorithm && k.Type == s.Type && k.PublicKey == s.PublicKey
 }
 
+// Domain is a registration as Gandi holds it, less everything the tool does
+// not read. A field Gandi's answer lacks is nil, not false or zero: the
+// reader says it does not know, and does not report a lock as off or a
+// domain as expired for want of a field.
+type Domain struct {
+	// Status is the registry's EPP statuses, clientTransferProhibited
+	// among them when the transfer lock is on.
+	Status []string `json:"status"`
+	// CanTLDLock is whether the top-level domain offers a transfer lock.
+	CanTLDLock *bool     `json:"can_tld_lock"` //nolint:tagliatelle // the API spells it can_tld_lock
+	AutoRenew  AutoRenew `json:"autorenew"`
+	Dates      Dates     `json:"dates"`
+}
+
+// AutoRenew is whether Gandi renews the registration by itself.
+type AutoRenew struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// Dates is when the registration ends at the registry.
+type Dates struct {
+	RegistryEndsAt *time.Time `json:"registry_ends_at"` //nolint:tagliatelle // the API spells it registry_ends_at
+}
+
 // New returns a client.
 func New(httpClient *http.Client, baseURL, token string) (*Client, error) {
 	base, err := url.Parse(baseURL)
@@ -74,6 +100,16 @@ func (c *Client) Nameservers(ctx context.Context, domain string) ([]string, erro
 	}
 
 	return ns, nil
+}
+
+// Domain returns the domain's registration.
+func (c *Client) Domain(ctx context.Context, domain string) (*Domain, error) {
+	var details Domain
+	if err := c.do(ctx, http.MethodGet, "domains/"+domain, nil, &details); err != nil {
+		return nil, err
+	}
+
+	return &details, nil
 }
 
 // SetNameservers replaces the domain's delegation.
