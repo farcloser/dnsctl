@@ -1,5 +1,6 @@
 // Package desec is the slice of deSEC's API the tool uses: a domain, its
-// DNSSEC keys, and bulk replacement of record sets.
+// DNSSEC keys, bulk replacement of record sets, and, for the one who holds
+// a token that may, the account's tokens and their policies (tokens.go).
 package desec
 
 import (
@@ -140,6 +141,15 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 }
 
 func (c *Client) doWith(ctx context.Context, token, method, path string, body, out any) error {
+	return c.send(ctx, token, method, path, body, out, false)
+}
+
+// send makes one request. With once, the request is one that must not reach
+// deSEC twice, a creation whose second copy is a second thing: it is sent
+// with a body that cannot be replayed, which is what an HTTP client reads
+// before it sends a request again, and the transport this tool runs on
+// retries no such request.
+func (c *Client) send(ctx context.Context, token, method, path string, body, out any, once bool) error {
 	ref, err := url.Parse(path)
 	if err != nil {
 		return fmt.Errorf("%w: path %q: %w", fault.ErrInvalidArgument, path, err)
@@ -159,6 +169,10 @@ func (c *Client) doWith(ctx context.Context, token, method, path string, body, o
 	req, err := http.NewRequestWithContext(ctx, method, c.base.ResolveReference(ref).String(), payload)
 	if err != nil {
 		return fmt.Errorf("%w: %w", fault.ErrNetworkCommunication, err)
+	}
+
+	if once {
+		req.GetBody = nil
 	}
 
 	req.Header.Set("Authorization", "Token "+token)

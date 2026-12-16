@@ -1,6 +1,7 @@
 // Package zones reads the declarative zones file: every domain the
-// organisation owns, the registrar it is held at, and every record set the
-// zone carries. The file is the whole zone: a record set present in DNS and
+// organisation owns, the registrar it is held at, every record set the
+// zone carries, and the names of the deSEC tokens its runs use. The file is the whole zone: a record set present in DNS
+// and
 // absent from the file is one to delete.
 package zones
 
@@ -10,6 +11,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mycophonic/primordium/fault"
 	"go.yaml.in/yaml/v4"
@@ -61,9 +64,64 @@ var (
 	subname    = regexp.MustCompile(`^(\*|[a-z0-9_](-*[a-z0-9_])*)(\.[a-z0-9_](-*[a-z0-9_])*)*$`)
 )
 
+// MaxTokenName is the longest name deSEC gives a token, in characters.
+const MaxTokenName = 64
+
 // Config is the zones file.
 type Config struct {
-	Zones []Zone `yaml:"zones"`
+	Zones  []Zone `yaml:"zones"`
+	Tokens Tokens `yaml:"tokens"`
+}
+
+// Tokens names the deSEC tokens the runs on this file use, one a role,
+// each by the name it has in the account. The tool derives what each may
+// do from the zones above and nothing else, so the file that lists a zone
+// is the file that grants write on it. A role left empty is a token the
+// tool does not look at. A token belongs to one file: two files that named
+// the same one would each take the other's zones away from it.
+type Tokens struct {
+	// Plan is the token plan runs with: it reads, and writes nothing.
+	Plan string `yaml:"plan"`
+	// Apply is the token apply runs with: it writes the record sets of
+	// the zones in the file, and nothing else.
+	Apply string `yaml:"apply"`
+	// Create is the token whose only right is to create a zone.
+	Create string `yaml:"create"`
+}
+
+// Declared reports whether the file names a token for any role.
+func (t Tokens) Declared() bool {
+	return t.Plan != "" || t.Apply != "" || t.Create != ""
+}
+
+func (t Tokens) validate() error {
+	seen := map[string]string{}
+
+	for _, entry := range [][2]string{{"plan", t.Plan}, {"apply", t.Apply}, {"create", t.Create}} {
+		role, name := entry[0], entry[1]
+		if name == "" {
+			continue
+		}
+
+		if utf8.RuneCountInString(name) > MaxTokenName || strings.TrimSpace(name) != name ||
+			strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == unicode.MaxASCII }) {
+			return fmt.Errorf(
+				"%w: token name %q for %s: at most %d characters, no space at either end, no control character",
+				ErrInvalidZonesFile, name, role, MaxTokenName,
+			)
+		}
+
+		if other, dup := seen[name]; dup {
+			return fmt.Errorf(
+				"%w: token %q is named for both %s and %s: a role has a token of its own",
+				ErrInvalidZonesFile, name, other, role,
+			)
+		}
+
+		seen[name] = role
+	}
+
+	return nil
 }
 
 // Zone is one domain: its registrar, the record sets it carries, and the
@@ -133,6 +191,10 @@ func (c *Config) Validate() error {
 		}
 
 		seen[zone.Name] = struct{}{}
+	}
+
+	if err := c.Tokens.validate(); err != nil {
+		return fmt.Errorf("tokens: %w", err)
 	}
 
 	return nil

@@ -25,6 +25,7 @@ import (
 	"github.com/farcloser/dnsctl/internal/domains"
 	"github.com/farcloser/dnsctl/internal/gandi"
 	"github.com/farcloser/dnsctl/internal/reconcile"
+	"github.com/farcloser/dnsctl/internal/tokens"
 	"github.com/farcloser/dnsctl/internal/zones"
 )
 
@@ -60,7 +61,10 @@ Tokens come from the environment, never from a flag. Each is read from its varia
       deSEC token whose only right is to create domains. apply needs
       it when a zone in the file does not exist yet.
   ` + envGandi + `
-      Gandi personal access token with domain management.`
+      Gandi personal access token with domain management.
+  ` + envDesecAdmin + `
+      deSEC token that may manage tokens: the account's root. Only the
+      tokens commands read it; give it to no other run.`
 
 // version is stamped by the build (-X main.version): the tag on a release,
 // `git describe` on a development build.
@@ -73,6 +77,7 @@ type rootCommand struct {
 	Check   checkCommand   `cmd:"" help:"Load and validate the zones file. No token and no network."`
 	Plan    planCommand    `cmd:"" help:"Show what apply would change. Exit 2 when something would, 1 when apply would refuse it."`
 	Apply   applyCommand   `cmd:"" help:"Make deSEC and the registrar match the zones file."`
+	Tokens  tokensCommand  `cmd:"" help:"Give the deSEC tokens the zones file names the rights its zones imply."`
 	Domains domainsCommand `cmd:"" help:"Report each domain's registration at the registrar: its end, auto-renew, the transfer lock. Reads only. Exit 2 when something needs a look."`
 	Version versionCommand `cmd:"" help:"Print the version."`
 
@@ -97,6 +102,22 @@ type applyCommand struct {
 type domainsCommand struct {
 	Zones string `arg:""       help:"The zones file."                                      type:"existingfile"`
 	Days  int    `default:"30" help:"Flag a registration that ends within this many days."`
+}
+
+type tokensCommand struct {
+	Plan  tokensPlanCommand  `cmd:"" help:"Show how the tokens the file names differ from what its zones imply. Exit 2 when they do, 1 when apply would refuse."`
+	Apply tokensApplyCommand `cmd:"" help:"Set the tokens the file names to what its zones imply, and create those the account lacks."`
+}
+
+type tokensPlanCommand struct {
+	Zones string `arg:""                                                                              help:"The zones file." type:"existingfile"`
+	Prune bool   `help:"Plan the removal of every policy the file does not imply, on its own tokens."`
+}
+
+type tokensApplyCommand struct {
+	Zones      string `arg:""                                                                                         help:"The zones file." type:"existingfile"`
+	Prune      bool   `help:"Remove every policy the file does not imply, on its own tokens."`
+	SecretsDir string `help:"Directory a new token's secret is written to, in a file of its own, never over another." type:"existingdir"`
 }
 
 type versionCommand struct{}
@@ -227,6 +248,70 @@ func (cmd *planCommand) Run(ctx context.Context, root *rootCommand) error {
 
 	if !plan.Empty() {
 		return errChanges
+	}
+
+	return nil
+}
+
+// tokens loads the file and plans its tokens; both tokens commands start
+// here. They read the admin token and no other.
+func (root *rootCommand) tokens(ctx context.Context, path string, prune bool) (*tokens.Manager, *tokens.Plan, error) {
+	cfg, err := zones.Load(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("zones file: %w", err)
+	}
+
+	admin, err := root.required(envDesecAdmin)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	client, err := desec.NewAdmin(transporter.NewClient(transportOptions(false)), root.DesecBaseURL, admin)
+	if err != nil {
+		return nil, nil, fmt.Errorf("deSEC client: %w", err)
+	}
+
+	manager := &tokens.Manager{DeSEC: client}
+
+	plan, err := manager.Plan(ctx, cfg, prune)
+	if err != nil {
+		return nil, nil, fmt.Errorf("planning the tokens: %w", err)
+	}
+
+	plan.Write(root.out)
+
+	if err := plan.Refused(); err != nil {
+		return nil, nil, fmt.Errorf("plan refused: %w", err)
+	}
+
+	return manager, plan, nil
+}
+
+func (cmd *tokensPlanCommand) Run(ctx context.Context, root *rootCommand) error {
+	_, plan, err := root.tokens(ctx, cmd.Zones, cmd.Prune)
+	if err != nil {
+		return err
+	}
+
+	if !plan.Empty() {
+		return errChanges
+	}
+
+	return nil
+}
+
+func (cmd *tokensApplyCommand) Run(ctx context.Context, root *rootCommand) error {
+	manager, plan, err := root.tokens(ctx, cmd.Zones, cmd.Prune)
+	if err != nil {
+		return err
+	}
+
+	if plan.Empty() {
+		return nil
+	}
+
+	if err := manager.Apply(ctx, plan, cmd.SecretsDir); err != nil {
+		return fmt.Errorf("applying: %w", err)
 	}
 
 	return nil
