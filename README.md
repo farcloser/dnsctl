@@ -248,9 +248,10 @@ leaves a token no wider than both what it was and what the file makes it.
 deSEC returns a token's secret once, when it creates the token. `tokens apply` writes it
 to a file of its own in the directory `--secrets-dir` names (`desec-plan.token`,
 `desec-apply.token`, `desec-create.token`, mode 0600), prints it nowhere, never writes
-over a file that is there, and creates nothing when no directory is given. Name a
-directory that is in no repository. Move each secret where its runs read it, then delete
-the file:
+over a file that is there, and creates nothing when no directory is given. The directory
+must be in no git repository: one in a work tree, at any depth and whatever the
+repository ignores, or in a git directory, is refused before deSEC is asked anything.
+Move each secret where its runs read it, then delete the file:
 
 ```bash
 gh secret set DESEC_API_TOKEN < desec-apply.token

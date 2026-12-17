@@ -402,6 +402,109 @@ func TestASecretFileIsNeverWrittenOver(t *testing.T) {
 	}
 }
 
+// A secret is not written where git would see it: a directory in a work
+// tree, at any depth, or in a git directory, is refused before anything is
+// asked of deSEC, so no token is made and no file written. A directory in
+// no repository is taken.
+func TestASecretsDirectoryInARepositoryIsRefused(t *testing.T) {
+	t.Parallel()
+
+	cfg := config()
+	cfg.Tokens = zones.Tokens{Plan: "infra-plan"}
+
+	// The directory as the error names it, the links on the way to it followed.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dir := range []string{
+		"clone/.git/hooks", "clone/sub/deeper", "linked/sub", "bare/objects", "bare/refs", "outside/sub",
+	} {
+		if err = os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A linked work tree and a submodule have a file for a .git.
+	for file, content := range map[string]string{
+		"linked/.git": "gitdir: ../clone/.git/worktrees/linked\n", "bare/HEAD": "ref: refs/heads/main\n",
+	} {
+		if err = os.WriteFile(filepath.Join(root, filepath.FromSlash(file)), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Each directory refused, and the repository it is in; none for the one
+	// that does not exist.
+	refused := map[string]string{
+		"clone": "clone", "clone/sub": "clone", "clone/sub/deeper": "clone",
+		"clone/.git": "clone", "clone/.git/hooks": "clone",
+		"linked": "linked", "linked/sub": "linked",
+		"bare": "bare", "bare/objects": "bare",
+		"absent": "",
+	}
+
+	// A link that leads into a repository is in it. Not every Windows
+	// account may make one.
+	if err = os.Symlink(filepath.Join(root, "clone", "sub"), filepath.Join(root, "outside", "link")); err == nil {
+		refused["outside/link"] = "clone"
+	} else if runtime.GOOS != "windows" {
+		t.Fatal(err)
+	}
+
+	for dir, repository := range refused {
+		acct := newAccount("one.example", "two.example")
+		m := acct.manager(t)
+
+		plan, planErr := m.Plan(t.Context(), cfg, false)
+		if planErr != nil {
+			t.Fatalf("Plan: %v", planErr)
+		}
+
+		err = m.Apply(t.Context(), plan, filepath.Join(root, filepath.FromSlash(dir)))
+		if err == nil || !errors.Is(err, fault.ErrInvalidArgument) || len(acct.writes) != 0 {
+			t.Errorf("Apply with %s = %v, writes %v", dir, err, acct.writes)
+
+			continue
+		}
+
+		named := "is in the git repository at " + filepath.Join(root, repository) + ", where"
+		if strings.Contains(err.Error(), "is in the git repository at") != (repository != "") ||
+			repository != "" && !strings.Contains(err.Error(), named) {
+			t.Errorf("Apply with %s = %v, want the repository %q named", dir, err, repository)
+		}
+	}
+
+	walkErr := filepath.WalkDir(root, func(path string, _ os.DirEntry, err error) error {
+		if strings.HasSuffix(path, ".token") {
+			t.Errorf("a secret is written at %s", path)
+		}
+
+		return err
+	})
+	if walkErr != nil {
+		t.Fatal(walkErr)
+	}
+
+	acct := newAccount("one.example", "two.example")
+	m := acct.manager(t)
+
+	plan, err := m.Plan(t.Context(), cfg, false)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	outside := filepath.Join(root, "outside", "sub")
+	if err = m.Apply(t.Context(), plan, outside); err != nil {
+		t.Fatalf("Apply with a directory in no repository: %v", err)
+	}
+
+	if _, err = os.Stat(filepath.Join(outside, tokens.SecretFile(tokens.RolePlan))); err != nil {
+		t.Fatalf("the secret is not where it was asked for: %v", err)
+	}
+}
+
 // A creation that fails says what it left in the account, which the error
 // alone does not: nothing when deSEC refused it, and, when deSEC made the
 // token and its answer was lost, a token nobody holds the secret of, named

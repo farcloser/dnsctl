@@ -115,9 +115,9 @@ type tokensPlanCommand struct {
 }
 
 type tokensApplyCommand struct {
-	Zones      string `arg:""                                                                                         help:"The zones file." type:"existingfile"`
+	Zones      string `arg:""                                                                                                                             help:"The zones file." type:"existingfile"`
 	Prune      bool   `help:"Remove every policy the file does not imply, on its own tokens."`
-	SecretsDir string `help:"Directory a new token's secret is written to, in a file of its own, never over another." type:"existingdir"`
+	SecretsDir string `help:"Directory a new token's secret is written to, in a file of its own, never over another. One in a git repository is refused." type:"existingdir"`
 }
 
 type versionCommand struct{}
@@ -301,6 +301,14 @@ func (cmd *tokensPlanCommand) Run(ctx context.Context, root *rootCommand) error 
 }
 
 func (cmd *tokensApplyCommand) Run(ctx context.Context, root *rootCommand) error {
+	// Before deSEC is asked anything: a directory that is refused is refused
+	// whatever the account holds, and not only on the day a token is created.
+	if cmd.SecretsDir != "" {
+		if err := tokens.CheckSecretsDir(cmd.SecretsDir); err != nil {
+			return fmt.Errorf("applying: %w", err)
+		}
+	}
+
 	manager, plan, err := root.tokens(ctx, cmd.Zones, cmd.Prune)
 	if err != nil {
 		return err
