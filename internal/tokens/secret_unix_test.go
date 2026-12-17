@@ -123,3 +123,36 @@ func secretThatCannotBeWritten(t *testing.T) {
 		t.Fatalf("the secret: %q, %v", secret, err)
 	}
 }
+
+// A directory that cannot be looked into is not known to be outside a
+// repository, and is refused as one that cannot be read: nothing is asked of
+// deSEC. Root looks into anything, so there is nothing to see as root.
+func TestASecretsDirectoryThatCannotBeLookedIntoIsRefused(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory whatever its mode")
+	}
+
+	cfg := config()
+	cfg.Tokens = zones.Tokens{Plan: "infra-plan"}
+
+	acct := newAccount("one.example", "two.example")
+	m := acct.manager(t)
+
+	plan, err := m.Plan(t.Context(), cfg, false)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "closed")
+	if err = os.Mkdir(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	err = m.Apply(t.Context(), plan, dir)
+	if err == nil || !errors.Is(err, fault.ErrReadFailure) || len(acct.writes) != 0 ||
+		!strings.Contains(err.Error(), "is a git repository cannot be told") {
+		t.Fatalf("Apply with a directory that cannot be looked into = %v, writes %v", err, acct.writes)
+	}
+}

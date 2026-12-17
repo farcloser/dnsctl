@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -324,14 +325,93 @@ func count(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
+// CheckSecretsDir refuses a directory a secret is not to be written to: one
+// in a git repository, where a secret is one `git add` from published. That
+// is a work tree, down to its last subdirectory, and a git directory, a bare
+// repository's included. What the repository ignores is refused all the
+// same: an ignore rule is not the directory's, and the next edit of it or a
+// `git add -f` undoes it.
+func CheckSecretsDir(dir string) error {
+	resolved, err := filepath.Abs(dir)
+	if err == nil {
+		// A link that leads into a repository is in it.
+		resolved, err = filepath.EvalSymlinks(resolved)
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w: the secrets directory %s: %w", fault.ErrInvalidArgument, dir, err)
+	}
+
+	for current := resolved; ; current = filepath.Dir(current) {
+		found, err := repository(current)
+		if err != nil {
+			return fmt.Errorf(
+				"the secrets directory %s: whether %s is a git repository cannot be told: %w", dir, current, err,
+			)
+		}
+
+		if found {
+			return fmt.Errorf(
+				"%w: the secrets directory %s is in the git repository at %s, where a secret is one "+
+					"`git add` from published. Name a directory that is in no repository",
+				fault.ErrInvalidArgument, dir, current,
+			)
+		}
+
+		if filepath.Dir(current) == current {
+			return nil
+		}
+	}
+}
+
+// repository reports whether dir is the top of a git work tree or a git
+// directory. A work tree's top holds a .git: a directory, or the file a
+// linked work tree and a submodule have, and a .git that is neither counts
+// too. A git directory, which has no .git, is known by what git itself asks
+// of one.
+func repository(dir string) (bool, error) {
+	if found, err := holds(dir, ".git"); found || err != nil {
+		return found, err
+	}
+
+	for _, name := range []string{"HEAD", "objects", "refs"} {
+		if found, err := holds(dir, name); !found || err != nil {
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
+// holds reports whether dir has an entry of that name. One that cannot be
+// looked for is an error, never an absence.
+func holds(dir, name string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(dir, name))
+	if err == nil {
+		return true, nil
+	}
+
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+
+	return false, fmt.Errorf("%w: %w", fault.ErrReadFailure, err)
+}
+
 // Apply makes every change in the plan, and creates the tokens the account
 // lacks, each one's secret written to a file of its own in secretsDir: deSEC
 // returns a secret once, and it is printed nowhere. A refused plan is not
 // applied, and neither is one that would create a token with nowhere to put
-// its secret.
+// its secret, nor any plan given a directory CheckSecretsDir refuses.
 func (m *Manager) Apply(ctx context.Context, plan *Plan, secretsDir string) error {
 	if err := plan.Refused(); err != nil {
 		return err
+	}
+
+	if secretsDir != "" {
+		if err := CheckSecretsDir(secretsDir); err != nil {
+			return err
+		}
 	}
 
 	for i := range plan.Tokens {

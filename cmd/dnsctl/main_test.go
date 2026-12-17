@@ -44,6 +44,8 @@ type fakes struct {
 	// created counts the tokens made: each creation is answered with an
 	// error, the token made all the same.
 	created atomic.Int32
+	// asked counts the requests deSEC got.
+	asked atomic.Int32
 }
 
 // The tokens the fakes answer to, and nothing else: a token read wrong, a
@@ -82,6 +84,8 @@ func (f *fakes) admin(w http.ResponseWriter, r *http.Request, path string) {
 }
 
 func (f *fakes) desec(w http.ResponseWriter, r *http.Request) {
+	f.asked.Add(1)
+
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
 
 	switch {
@@ -663,6 +667,40 @@ func TestTokensApplyCreatesATokenOnce(t *testing.T) {
 
 	if left, _ := os.ReadDir(dir); len(left) != 0 {
 		t.Fatalf("a secret file is left for a secret that never arrived: %v", left[0].Name())
+	}
+}
+
+// A secrets directory in a git repository ends the run before deSEC is
+// asked anything, with a token to create or with none: at the work tree's
+// top, under it, and in its git directory.
+func TestTokensApplyRefusesASecretsDirectoryInARepository(t *testing.T) {
+	t.Parallel()
+
+	clone := t.TempDir()
+	for _, dir := range []string{".git", "sub"} {
+		if err := os.Mkdir(filepath.Join(clone, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, held := range []string{`[]`, `[{"id": "1", "name": "infra-plan"}]`} {
+		for _, dir := range []string{clone, filepath.Join(clone, "sub"), filepath.Join(clone, ".git")} {
+			f := &fakes{tokens: held}
+
+			code, stdout, stderr := commandWith(
+				t, f, environment{envDesecAdmin: adminToken}, "tokens apply --secrets-dir="+dir, tokensFile,
+			)
+			if code != exitError || f.asked.Load() != 0 || !strings.Contains(stderr, "is in the git repository at") {
+				t.Errorf(
+					"%s, account %s: exit %d after %d requests, stdout %q, stderr %q",
+					dir, held, code, f.asked.Load(), stdout, stderr,
+				)
+			}
+
+			if left, _ := os.ReadDir(dir); len(left) != 0 && dir != clone {
+				t.Errorf("%s: something is written there: %v", dir, left[0].Name())
+			}
+		}
 	}
 }
 
