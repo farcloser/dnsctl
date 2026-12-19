@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -132,27 +132,6 @@ func (f *fakes) gandi(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// TestMain has the process trust the one certificate every httptest TLS
-// server presents. The command makes its own HTTP clients, each a copy of
-// the default transport as it is at the client's first request, and the
-// clients refuse a base URL that is not https.
-func TestMain(m *testing.M) {
-	srv := httptest.NewTLSServer(http.NotFoundHandler())
-	roots := x509.NewCertPool()
-
-	roots.AddCert(srv.Certificate())
-	srv.Close()
-
-	transport, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		panic("http.DefaultTransport is not an *http.Transport")
-	}
-
-	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}
-
-	m.Run()
-}
-
 // plan runs the command end to end, kong included, against the fakes.
 func plan(t *testing.T, f *fakes) (code int, stdout, stderr string) {
 	t.Helper()
@@ -190,14 +169,41 @@ func commandOn(
 ) (code int, stdout, stderr string) {
 	t.Helper()
 
-	ds := httptest.NewTLSServer(desecAPI)
-	gs := httptest.NewTLSServer(gandiAPI)
+	return commandAt(t, standIn(t, desecAPI, nil), standIn(t, gandiAPI, nil), env, name, file)
+}
 
-	t.Cleanup(ds.Close)
-	t.Cleanup(gs.Close)
+// standIn serves a service over TLS as config has it, httptest's own when
+// it is nil.
+func standIn(t *testing.T, api http.HandlerFunc, config *tls.Config) *httptest.Server {
+	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "zones.yaml")
+	srv := httptest.NewUnstartedServer(api)
+	srv.TLS = config
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+// commandAt is commandWith against the two stand-ins given, their
+// certificate the roots the command is told to trust.
+func commandAt(
+	t *testing.T, ds, gs *httptest.Server, env environment, name, file string,
+) (code int, stdout, stderr string) {
+	t.Helper()
+
+	dir := t.TempDir()
+
+	path := filepath.Join(dir, "zones.yaml")
 	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The two stand-ins present the one certificate httptest has.
+	roots := filepath.Join(dir, "roots.pem")
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ds.Certificate().Raw})
+
+	if err := os.WriteFile(roots, certificate, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -206,6 +212,7 @@ func commandOn(
 	args := append([]string{
 		"--desec-base-url", ds.URL + "/api/v1/",
 		"--gandi-base-url", gs.URL + "/v5/domain/",
+		"--roots", roots,
 	}, strings.Fields(name)...)
 
 	code = run(t.Context(), env.lookup, append(args, path), &out, &errOut)
@@ -326,6 +333,123 @@ func TestApplyMakesEachCallWithItsOwnToken(t *testing.T) {
 	want := []string{"desec create", "desec rrsets", "gandi create key"}
 	if code != exitOK || !slices.Equal(services.writes, want) {
 		t.Fatalf("exit %d, writes %v, want %v\nstdout %q\nstderr %q", code, services.writes, want, stdout, stderr)
+	}
+}
+
+// Gandi answers at TLS 1.2 and no higher, and is reached; deSEC is asked at
+// TLS 1.3 with a post-quantum hybrid key exchange, and a server that has
+// less gets no request.
+func TestEachServiceIsAskedAtItsTLSLevel(t *testing.T) {
+	t.Parallel()
+
+	held := []desec.RRset{{Subname: "www", Type: "CNAME", TTL: 3600, Records: []string{"site.pages.dev."}}}
+	env := environment{envDesec: routineToken, envGandi: registrarToken}
+
+	f := &fakes{rrsets: held}
+	old := standIn(t, f.gandi, &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12})
+
+	code, stdout, stderr := commandAt(t, standIn(t, f.desec, nil), old, env, "plan", zonesFile)
+	if code != exitOK || !strings.Contains(stdout, "No changes.") {
+		t.Errorf("Gandi at TLS 1.2: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+
+	lesser := map[string]*tls.Config{
+		"TLS 1.2": {MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12},
+		"no hybrid key exchange": {
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP384},
+		},
+	}
+
+	// Every client deSEC is asked with: the routine token's, and the one
+	// of the token that manages tokens.
+	for command, with := range map[string]struct {
+		env  environment
+		file string
+	}{
+		"plan":        {env: env, file: zonesFile},
+		"tokens plan": {env: environment{envDesecAdmin: adminToken}, file: tokensFile},
+	} {
+		for name, config := range lesser {
+			f := &fakes{rrsets: held, tokens: "[]"}
+
+			code, stdout, stderr := commandAt(
+				t, standIn(t, f.desec, config), standIn(t, f.gandi, nil), with.env, command, with.file,
+			)
+			if code != exitError || f.asked.Load() != 0 {
+				t.Errorf(
+					"%s, deSEC with %s: exit %d, requests %d, stdout %q, stderr %q",
+					command, name, code, f.asked.Load(), stdout, stderr,
+				)
+			}
+		}
+	}
+}
+
+// A read that deSEC fails once is asked again, and the plan is that of a
+// deSEC that answered.
+func TestAReadThatFailsIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	f := &fakes{rrsets: []desec.RRset{
+		{Subname: "www", Type: "CNAME", TTL: 3600, Records: []string{"site.pages.dev."}},
+	}}
+
+	var failed atomic.Bool
+
+	flaky := func(w http.ResponseWriter, r *http.Request) {
+		if failed.CompareAndSwap(false, true) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+
+			return
+		}
+
+		f.desec(w, r)
+	}
+
+	env := environment{envDesec: routineToken, envGandi: registrarToken}
+
+	code, stdout, stderr := commandOn(t, flaky, f.gandi, env, "plan", zonesFile)
+	if code != exitOK || !failed.Load() || !strings.Contains(stdout, "No changes.") {
+		t.Fatalf("exit %d, failed once %t, stdout %q, stderr %q", code, failed.Load(), stdout, stderr)
+	}
+}
+
+// A stand-in is trusted for the roots the command is given and for nothing
+// else: without them its certificate is refused and it gets no request.
+func TestRootsAreWhatTrustsAStandIn(t *testing.T) {
+	t.Parallel()
+
+	f := &fakes{}
+	ds, gs := standIn(t, f.desec, nil), standIn(t, f.gandi, nil)
+
+	dir := t.TempDir()
+	zones, empty := filepath.Join(dir, "zones.yaml"), filepath.Join(dir, "empty.pem")
+
+	for path, content := range map[string]string{zones: zonesFile, empty: "no certificate\n"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := environment{envDesec: routineToken, envGandi: registrarToken}
+	bases := []string{"--desec-base-url", ds.URL + "/api/v1/", "--gandi-base-url", gs.URL + "/v5/domain/"}
+
+	for name, tc := range map[string]struct {
+		flags []string
+		want  string
+	}{
+		"no roots":                       {want: "certificate"},
+		"roots that hold no certificate": {flags: []string{"--roots", empty}, want: "holds no certificate"},
+	} {
+		var out, errOut bytes.Buffer
+
+		args := slices.Concat(bases, tc.flags, []string{"plan", zones})
+
+		code := run(t.Context(), env.lookup, args, &out, &errOut)
+		if code != exitError || !strings.Contains(errOut.String(), tc.want) || f.asked.Load() != 0 {
+			t.Errorf("%s: exit %d, requests %d, stderr %q", name, code, f.asked.Load(), errOut.String())
+		}
 	}
 }
 
