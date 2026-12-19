@@ -341,7 +341,8 @@ just do release --local --dry-run
 |------|------|
 | `cmd/dnsctl` | The command. |
 | `internal/zones` | Reads and validates the zones file. |
-| `internal/desec`, `internal/gandi` | The two API clients, each the slice of its API the tool uses. |
 | `internal/reconcile` | Computes the plan and applies it. |
 | `internal/domains` | Judges each domain's registration. |
 | `internal/tokens` | Computes what the deSEC tokens the file names should be, and sets them. |
+
+The two API clients are [go-fragglerock](https://github.com/corecloser/go-fragglerock)'s `desec` and `gandi` packages.

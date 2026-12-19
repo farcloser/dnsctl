@@ -15,8 +15,8 @@ import (
 	"testing"
 
 	"github.com/mycophonic/primordium/fault"
+	"go.farcloser.world/fragglerock/desec"
 
-	"github.com/farcloser/dnsctl/internal/desec"
 	"github.com/farcloser/dnsctl/internal/tokens"
 	"github.com/farcloser/dnsctl/internal/zones"
 )

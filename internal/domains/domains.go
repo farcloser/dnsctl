@@ -15,7 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/farcloser/dnsctl/internal/gandi"
+	"go.farcloser.world/fragglerock/gandi"
+
 	"github.com/farcloser/dnsctl/internal/zones"
 )
 

@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/mycophonic/primordium/fault"
+	"go.farcloser.world/fragglerock/gandi"
 
 	"github.com/farcloser/dnsctl/internal/domains"
-	"github.com/farcloser/dnsctl/internal/gandi"
 	"github.com/farcloser/dnsctl/internal/zones"
 )
 
