@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mycophonic/primordium/fault"
+	"go.farcloser.world/fragglerock"
 	"go.farcloser.world/fragglerock/gandi"
 
 	"github.com/farcloser/dnsctl/internal/domains"
@@ -122,7 +122,7 @@ func TestJudge(t *testing.T) {
 func TestCheckReportsEveryDomain(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v5/domain/domains/fine.org":
 			_, _ = io.WriteString(w, `{"status": ["clientTransferProhibited"], "can_tld_lock": true,
@@ -136,7 +136,7 @@ func TestCheckReportsEveryDomain(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := gandi.New(srv.Client(), srv.URL+"/v5/domain/", "pat")
+	client, err := gandi.NewReader(srv.Client(), srv.URL+"/v5/domain/", "pat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ domain poor.org
 	// domain passed over would read as a domain with nothing to look at.
 	cfg.Zones = append(cfg.Zones, zones.Zone{Name: "absent.org"})
 
-	if _, err = domains.Check(t.Context(), client, cfg, now(), month); !errors.Is(err, fault.ErrNotFound) ||
+	if _, err = domains.Check(t.Context(), client, cfg, now(), month); !errors.Is(err, fragglerock.ErrNotFound) ||
 		!strings.Contains(err.Error(), "domain absent.org") {
 		t.Errorf("absent domain: err = %v", err)
 	}

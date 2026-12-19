@@ -34,6 +34,14 @@ type fakeServices struct {
 	writes      []string
 }
 
+// The tokens the fakes answer to: deSEC creates a zone for the creation
+// token alone and does the rest for the routine one alone.
+const (
+	routineToken   = "routine"
+	creationToken  = "creation"
+	registrarToken = "registrar"
+)
+
 func newFake() *fakeServices {
 	return &fakeServices{
 		domains:     map[string]desec.Domain{},
@@ -49,6 +57,18 @@ func (f *fakeServices) desecHandler(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
+
+	// A call is answered to the token that may make it, and to no other.
+	may := "Token " + routineToken
+	if r.Method == http.MethodPost && path == "domains/" {
+		may = "Token " + creationToken
+	}
+
+	if r.Header.Get("Authorization") != may {
+		http.Error(w, "not this token's to do", http.StatusForbidden)
+
+		return
+	}
 
 	switch {
 	case r.Method == http.MethodPost && path == "domains/":
@@ -108,6 +128,12 @@ func (f *fakeServices) gandiHandler(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v5/domain/domains/")
 	name, rest, _ := strings.Cut(path, "/")
 
+	if r.Header.Get("Authorization") != "Bearer "+registrarToken {
+		http.Error(w, "not this token's to do", http.StatusForbidden)
+
+		return
+	}
+
 	switch {
 	case r.Method == http.MethodGet && rest == "nameservers":
 		_ = json.NewEncoder(w).Encode(f.nameservers[name])
@@ -156,23 +182,48 @@ func (f *fakeServices) gandiHandler(w http.ResponseWriter, r *http.Request) {
 func reconciler(t *testing.T, f *fakeServices) *reconcile.Reconciler {
 	t.Helper()
 
-	ds := httptest.NewServer(http.HandlerFunc(f.desecHandler))
-	gs := httptest.NewServer(http.HandlerFunc(f.gandiHandler))
+	return reconcilerWith(t, f, creationToken)
+}
+
+// reconcilerWith is a reconciler on the fakes, with the creation token
+// given, or without one when it is empty.
+func reconcilerWith(t *testing.T, f *fakeServices, create string) *reconcile.Reconciler {
+	t.Helper()
+
+	ds := httptest.NewTLSServer(http.HandlerFunc(f.desecHandler))
+	gs := httptest.NewTLSServer(http.HandlerFunc(f.gandiHandler))
 
 	t.Cleanup(ds.Close)
 	t.Cleanup(gs.Close)
 
-	d, err := desec.New(ds.Client(), ds.URL+"/api/v1/", "t", "create")
-	if err != nil {
+	var (
+		rec = &reconcile.Reconciler{}
+		err error
+	)
+
+	if rec.Zones, err = desec.NewReader(ds.Client(), ds.URL+"/api/v1/", routineToken); err != nil {
 		t.Fatal(err)
 	}
 
-	g, err := gandi.New(gs.Client(), gs.URL+"/v5/domain/", "t")
-	if err != nil {
+	if rec.Records, err = desec.NewWriter(ds.Client(), ds.URL+"/api/v1/", routineToken); err != nil {
 		t.Fatal(err)
 	}
 
-	return &reconcile.Reconciler{DeSEC: d, Gandi: g}
+	if create != "" {
+		if rec.Creation, err = desec.NewWriter(ds.Client(), ds.URL+"/api/v1/", create); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if rec.Registry, err = gandi.NewReader(gs.Client(), gs.URL+"/v5/domain/", registrarToken); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec.Registrar, err = gandi.NewWriter(gs.Client(), gs.URL+"/v5/domain/", registrarToken); err != nil {
+		t.Fatal(err)
+	}
+
+	return rec
 }
 
 func config() *zones.Config {
@@ -359,23 +410,7 @@ func TestMissingZoneWithoutCreationTokenPlansAndRefusesToApply(t *testing.T) {
 	f.published["example.org"] = []gandi.Key{{ID: 5, Algorithm: 13, Type: "ksk", PublicKey: "KEY1"}}
 	f.nameservers["new.example"] = []string{"ns-1.gandi.net"}
 
-	ds := httptest.NewServer(http.HandlerFunc(f.desecHandler))
-	gs := httptest.NewServer(http.HandlerFunc(f.gandiHandler))
-
-	t.Cleanup(ds.Close)
-	t.Cleanup(gs.Close)
-
-	d, err := desec.New(ds.Client(), ds.URL+"/api/v1/", "t", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	g, err := gandi.New(gs.Client(), gs.URL+"/v5/domain/", "t")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	r := &reconcile.Reconciler{DeSEC: d, Gandi: g}
+	r := reconcilerWith(t, f, "")
 
 	// Held at phase delegated, as a new domain is: with no phase its plan
 	// would be refused for the delegation and the key in one run, and this

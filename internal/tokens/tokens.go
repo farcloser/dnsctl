@@ -43,6 +43,7 @@ import (
 	"strings"
 
 	"github.com/mycophonic/primordium/fault"
+	"go.farcloser.world/fragglerock"
 	"go.farcloser.world/fragglerock/desec"
 
 	"github.com/farcloser/dnsctl/internal/zones"
@@ -176,7 +177,7 @@ func (m *Manager) Plan(ctx context.Context, cfg *zones.Config, prune bool) (*Pla
 	held, err := m.DeSEC.Tokens(ctx)
 
 	switch {
-	case errors.Is(err, fault.ErrAuthenticationFailure):
+	case errors.Is(err, fragglerock.ErrUnauthorized):
 		return nil, fmt.Errorf("reading the tokens (the token given must be one that may manage tokens): %w", err)
 	case err != nil:
 		return nil, fmt.Errorf("reading the tokens: %w", err)

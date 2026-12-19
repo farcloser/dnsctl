@@ -46,7 +46,7 @@ type Report struct {
 // Check reads the registration of every zone in the configuration. A
 // registration that ends within the given time of now is flagged.
 func Check(
-	ctx context.Context, registrar *gandi.Client, cfg *zones.Config, now time.Time, within time.Duration,
+	ctx context.Context, registrar *gandi.Reader, cfg *zones.Config, now time.Time, within time.Duration,
 ) (*Report, error) {
 	report := &Report{Domains: make([]Domain, 0, len(cfg.Zones))}
 

@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,6 +57,7 @@ type fakes struct {
 // newline kept from its file say, is a 401.
 const (
 	routineToken   = "routine-token"
+	creationToken  = "creation-token"
 	registrarToken = "registrar-token"
 	adminToken     = "admin-token"
 )
@@ -127,6 +132,27 @@ func (f *fakes) gandi(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// TestMain has the process trust the one certificate every httptest TLS
+// server presents. The command makes its own HTTP clients, each a copy of
+// the default transport as it is at the client's first request, and the
+// clients refuse a base URL that is not https.
+func TestMain(m *testing.M) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	roots := x509.NewCertPool()
+
+	roots.AddCert(srv.Certificate())
+	srv.Close()
+
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		panic("http.DefaultTransport is not an *http.Transport")
+	}
+
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}
+
+	m.Run()
+}
+
 // plan runs the command end to end, kong included, against the fakes.
 func plan(t *testing.T, f *fakes) (code int, stdout, stderr string) {
 	t.Helper()
@@ -155,8 +181,17 @@ func commandWith(
 ) (code int, stdout, stderr string) {
 	t.Helper()
 
-	ds := httptest.NewServer(http.HandlerFunc(f.desec))
-	gs := httptest.NewServer(http.HandlerFunc(f.gandi))
+	return commandOn(t, f.desec, f.gandi, env, name, file)
+}
+
+// commandOn is commandWith against the two services given.
+func commandOn(
+	t *testing.T, desecAPI, gandiAPI http.HandlerFunc, env environment, name, file string,
+) (code int, stdout, stderr string) {
+	t.Helper()
+
+	ds := httptest.NewTLSServer(desecAPI)
+	gs := httptest.NewTLSServer(gandiAPI)
 
 	t.Cleanup(ds.Close)
 	t.Cleanup(gs.Close)
@@ -205,6 +240,92 @@ func TestPlanWithChangesExitsTwo(t *testing.T) {
 
 	if !strings.Contains(stdout, "www") {
 		t.Fatalf("stdout %q", stdout)
+	}
+}
+
+// created is deSEC and Gandi for an apply that creates the zone: deSEC does
+// not hold it and its delegation is deSEC's already. A call is answered to
+// the token that may make it and to no other, and the writes are kept.
+type created struct {
+	mu     sync.Mutex
+	exists bool
+	writes []string
+}
+
+func (c *created) desec(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
+	creation := r.Method == http.MethodPost && path == "domains/"
+
+	may := "Token " + routineToken
+	if creation {
+		may = "Token " + creationToken
+	}
+
+	switch {
+	case r.Header.Get("Authorization") != may:
+		c.writes = append(c.writes, "refused: "+r.Method+" "+path)
+
+		http.Error(w, "not this token's to do", http.StatusForbidden)
+	case creation:
+		c.exists = true
+		c.writes = append(c.writes, "desec create")
+
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(desec.Domain{
+			Name: "example.org", Keys: []desec.Key{{DNSKey: "257 3 13 NEWKEY", Flags: 257, Managed: true}},
+		})
+	case r.Method == http.MethodGet && path == "domains/example.org/" && c.exists:
+		_ = json.NewEncoder(w).Encode(desec.Domain{Name: "example.org"})
+	case r.Method == http.MethodGet && path == "domains/example.org/rrsets/":
+		_, _ = w.Write([]byte("[]"))
+	case r.Method == http.MethodPut && path == "domains/example.org/rrsets/":
+		c.writes = append(c.writes, "desec rrsets")
+		_, _ = w.Write([]byte("[]"))
+	default:
+		http.Error(w, r.Method+" "+path, http.StatusNotFound)
+	}
+}
+
+func (c *created) gandi(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	path := strings.TrimPrefix(r.URL.Path, "/v5/domain/domains/example.org/")
+
+	switch {
+	case r.Header.Get("Authorization") != "Bearer "+registrarToken:
+		c.writes = append(c.writes, "refused: "+r.Method+" "+path)
+
+		http.Error(w, "not this token's to do", http.StatusForbidden)
+	case r.Method == http.MethodGet && path == "nameservers":
+		_ = json.NewEncoder(w).Encode(reconcile.Nameservers())
+	case r.Method == http.MethodGet && path == "dnskeys":
+		_, _ = w.Write([]byte("[]"))
+	case r.Method == http.MethodPost && path == "dnskeys":
+		c.writes = append(c.writes, "gandi create key")
+
+		w.WriteHeader(http.StatusCreated)
+	default:
+		http.Error(w, r.Method+" "+path, http.StatusNotFound)
+	}
+}
+
+// The creation token creates the zone and does nothing else, the routine
+// token writes its records, and the registrar's token publishes its key.
+func TestApplyMakesEachCallWithItsOwnToken(t *testing.T) {
+	t.Parallel()
+
+	services := &created{}
+	env := environment{envDesec: routineToken, envDesecCreate: creationToken, envGandi: registrarToken}
+
+	code, stdout, stderr := commandOn(t, services.desec, services.gandi, env, "apply", zonesFile)
+
+	want := []string{"desec create", "desec rrsets", "gandi create key"}
+	if code != exitOK || !slices.Equal(services.writes, want) {
+		t.Fatalf("exit %d, writes %v, want %v\nstdout %q\nstderr %q", code, services.writes, want, stdout, stderr)
 	}
 }
 
@@ -628,7 +749,7 @@ func TestDomainsFailures(t *testing.T) {
 		"a domain the registrar does not have": {
 			env:     environment{envGandi: registrarToken},
 			command: "domains",
-			want:    "reading the registrations: domain example.org: resource not found",
+			want:    "reading the registrations: domain example.org: Gandi: GET domains/example.org: 404",
 		},
 		"a window before now": {
 			env:     environment{envGandi: registrarToken},

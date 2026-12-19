@@ -142,7 +142,7 @@ func (a *account) token(name string) (desec.Token, []desec.Policy) {
 func (a *account) manager(t *testing.T) *tokens.Manager {
 	t.Helper()
 
-	srv := httptest.NewServer(http.HandlerFunc(a.serve))
+	srv := httptest.NewTLSServer(http.HandlerFunc(a.serve))
 	t.Cleanup(srv.Close)
 
 	admin, err := desec.NewAdmin(srv.Client(), srv.URL+"/api/v1/", adminToken)
