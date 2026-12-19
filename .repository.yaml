@@ -1,0 +1,11 @@
+description: "Makes deSEC and the registrar (Gandi) match a zones file: zones, record sets, the delegation and the DNSSEC key at the registrar. Stateless, with plan and apply."
+topics:
+  - cli
+  - desec
+  - dns
+  - dns-as-code
+  - dnssec
+  - gandi
+  - go
+  - golang
+  - infrastructure-as-code
