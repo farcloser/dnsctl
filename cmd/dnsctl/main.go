@@ -142,23 +142,31 @@ func transportOptions(legacyTLS bool) transporter.Options {
 	}
 }
 
-// registrar returns the Gandi client. The token is read here, not while
+// registrar returns what reads Gandi and what writes to it, on one
+// connection pool and one rate limit. The token is read here, not while
 // parsing: check runs without it.
-func (root *rootCommand) registrar() (*gandi.Client, error) {
+func (root *rootCommand) registrar() (*gandi.Reader, *gandi.Writer, error) {
 	token, err := root.required(envGandi)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// api.gandi.net refuses a TLS 1.3 handshake ("protocol version not
 	// supported", the server's alert, on every attempt) and answers at
 	// 1.2, so this one client gets Go's default TLS. Nothing else does.
-	client, err := gandi.New(transporter.NewClient(transportOptions(true)), root.GandiBaseURL, token)
+	client := transporter.NewClient(transportOptions(true))
+
+	reader, err := gandi.NewReader(client, root.GandiBaseURL, token)
 	if err != nil {
-		return nil, fmt.Errorf("Gandi client: %w", err)
+		return nil, nil, fmt.Errorf("Gandi client: %w", err)
 	}
 
-	return client, nil
+	writer, err := gandi.NewWriter(client, root.GandiBaseURL, token)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Gandi client: %w", err)
+	}
+
+	return reader, writer, nil
 }
 
 func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
@@ -174,22 +182,31 @@ func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
 		return nil, err
 	}
 
-	gandiClient, err := root.registrar()
-	if err != nil {
+	rec := &reconcile.Reconciler{}
+
+	if rec.Registry, rec.Registrar, err = root.registrar(); err != nil {
 		return nil, err
 	}
 
 	// deSEC speaks TLS 1.3 and takes the process default: 1.3, hybrid
 	// post-quantum key exchange only.
-	desecClient, err := desec.New(
-		transporter.NewClient(transportOptions(false)),
-		root.DesecBaseURL, routine, create,
-	)
-	if err != nil {
+	client := transporter.NewClient(transportOptions(false))
+
+	if rec.Zones, err = desec.NewReader(client, root.DesecBaseURL, routine); err != nil {
 		return nil, fmt.Errorf("deSEC client: %w", err)
 	}
 
-	return &reconcile.Reconciler{DeSEC: desecClient, Gandi: gandiClient}, nil
+	if rec.Records, err = desec.NewWriter(client, root.DesecBaseURL, routine); err != nil {
+		return nil, fmt.Errorf("deSEC client: %w", err)
+	}
+
+	if create != "" {
+		if rec.Creation, err = desec.NewWriter(client, root.DesecBaseURL, create); err != nil {
+			return nil, fmt.Errorf("deSEC client: %w", err)
+		}
+	}
+
+	return rec, nil
 }
 
 // plan loads the file and computes the changes; both commands start here.
@@ -337,12 +354,12 @@ func (cmd *domainsCommand) Run(ctx context.Context, root *rootCommand) error {
 		return fmt.Errorf("%w: --days is %d", fault.ErrInvalidArgument, cmd.Days)
 	}
 
-	client, err := root.registrar()
+	registry, _, err := root.registrar()
 	if err != nil {
 		return err
 	}
 
-	report, err := domains.Check(ctx, client, cfg, time.Now(), time.Duration(cmd.Days)*hoursPerDay*time.Hour)
+	report, err := domains.Check(ctx, registry, cfg, time.Now(), time.Duration(cmd.Days)*hoursPerDay*time.Hour)
 	if err != nil {
 		return fmt.Errorf("reading the registrations: %w", err)
 	}

@@ -26,6 +26,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,6 +35,7 @@ import (
 	"strings"
 
 	"github.com/mycophonic/primordium/fault"
+	"go.farcloser.world/fragglerock"
 	"go.farcloser.world/fragglerock/desec"
 	"go.farcloser.world/fragglerock/gandi"
 
@@ -245,10 +247,18 @@ func writeRRset(out io.Writer, set desec.RRset) {
 	fmt.Fprintf(out, "  ~ %s %s ttl=%d %s\n", name, set.Type, set.TTL, strings.Join(set.Records, " "))
 }
 
-// Reconciler holds the two clients.
+// Reconciler holds the clients, each made with the token its calls take.
 type Reconciler struct {
-	DeSEC *desec.Client
-	Gandi *gandi.Client
+	// Zones reads deSEC and Records writes its record sets, both with the
+	// routine token.
+	Zones   *desec.Reader
+	Records *desec.Writer
+	// Creation creates a zone, with the token whose right that is. Nil
+	// when none was given: apply refuses a plan that creates a zone.
+	Creation *desec.Writer
+	// Registry reads the registrar and Registrar writes to it.
+	Registry  *gandi.Reader
+	Registrar *gandi.Writer
 }
 
 // Plan computes the changes for every zone in the configuration.
@@ -277,7 +287,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan) error {
 		return err
 	}
 
-	if !r.DeSEC.CanCreateDomains() {
+	if r.Creation == nil {
 		for i := range plan.Zones {
 			if plan.Zones[i].CreateDomain {
 				return fmt.Errorf(
@@ -304,10 +314,10 @@ func (r *Reconciler) planZone(ctx context.Context, zone *zones.Zone) (*ZonePlan,
 	// every key the registrar publishes then is one deSEC does not have.
 	var keys []desec.Key
 
-	domain, err := r.DeSEC.GetDomain(ctx, zone.Name)
+	domain, err := r.Zones.GetDomain(ctx, zone.Name)
 
 	switch {
-	case desec.IsNotFound(err):
+	case errors.Is(err, fragglerock.ErrNotFound):
 		zonePlan.CreateDomain = true
 		zonePlan.KeysPending = true
 		zonePlan.RRsets = wantedRRsets(zone)
@@ -316,7 +326,7 @@ func (r *Reconciler) planZone(ctx context.Context, zone *zones.Zone) (*ZonePlan,
 	default:
 		keys = domain.Keys
 
-		current, listErr := r.DeSEC.ListRRsets(ctx, zone.Name)
+		current, listErr := r.Zones.ListRRsets(ctx, zone.Name)
 		if listErr != nil {
 			return nil, fmt.Errorf("reading record sets: %w", listErr)
 		}
@@ -324,14 +334,14 @@ func (r *Reconciler) planZone(ctx context.Context, zone *zones.Zone) (*ZonePlan,
 		zonePlan.RRsets = diffRRsets(current, wantedRRsets(zone))
 	}
 
-	zonePlan.published, err = r.Gandi.Keys(ctx, zone.Name)
+	zonePlan.published, err = r.Registry.Keys(ctx, zone.Name)
 	if err != nil {
 		return nil, fmt.Errorf("reading published keys: %w", err)
 	}
 
 	zonePlan.KeysToCreate, zonePlan.KeysToDelete = diffKeys(zonePlan.published, keys)
 
-	zonePlan.delegation, err = r.Gandi.Nameservers(ctx, zone.Name)
+	zonePlan.delegation, err = r.Registry.Nameservers(ctx, zone.Name)
 	if err != nil {
 		return nil, fmt.Errorf("reading delegation: %w", err)
 	}
@@ -425,7 +435,7 @@ func (r *Reconciler) applyZone(ctx context.Context, zonePlan *ZonePlan) error {
 	toCreate, toDelete := zonePlan.KeysToCreate, zonePlan.KeysToDelete
 
 	if zonePlan.CreateDomain {
-		created, err := r.DeSEC.CreateDomain(ctx, zonePlan.Name)
+		created, err := r.Creation.CreateDomain(ctx, zonePlan.Name)
 		if err != nil {
 			return fmt.Errorf("creating zone: %w", err)
 		}
@@ -445,7 +455,7 @@ func (r *Reconciler) applyZone(ctx context.Context, zonePlan *ZonePlan) error {
 	}
 
 	if len(zonePlan.RRsets) > 0 {
-		if err := r.DeSEC.PutRRsets(ctx, zonePlan.Name, zonePlan.RRsets); err != nil {
+		if err := r.Records.PutRRsets(ctx, zonePlan.Name, zonePlan.RRsets); err != nil {
 			return fmt.Errorf("writing record sets: %w", err)
 		}
 
@@ -453,7 +463,7 @@ func (r *Reconciler) applyZone(ctx context.Context, zonePlan *ZonePlan) error {
 	}
 
 	if zonePlan.Nameservers != nil {
-		if err := r.Gandi.SetNameservers(ctx, zonePlan.Name, zonePlan.Nameservers); err != nil {
+		if err := r.Registrar.SetNameservers(ctx, zonePlan.Name, zonePlan.Nameservers); err != nil {
 			return fmt.Errorf("setting delegation: %w", err)
 		}
 
@@ -465,7 +475,7 @@ func (r *Reconciler) applyZone(ctx context.Context, zonePlan *ZonePlan) error {
 
 func (r *Reconciler) applyKeys(ctx context.Context, zone string, toCreate []gandi.KeySpec, toDelete []gandi.Key) error {
 	for _, spec := range toCreate {
-		if err := r.Gandi.CreateKey(ctx, zone, spec); err != nil {
+		if err := r.Registrar.CreateKey(ctx, zone, spec); err != nil {
 			return fmt.Errorf("publishing key: %w", err)
 		}
 
@@ -473,7 +483,7 @@ func (r *Reconciler) applyKeys(ctx context.Context, zone string, toCreate []gand
 	}
 
 	for _, key := range toDelete {
-		if err := r.Gandi.DeleteKey(ctx, zone, key.ID); err != nil {
+		if err := r.Registrar.DeleteKey(ctx, zone, key.ID); err != nil {
 			return fmt.Errorf("withdrawing key %d: %w", key.ID, err)
 		}
 

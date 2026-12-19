@@ -32,8 +32,10 @@ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRI
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-go.farcloser.world/fragglerock v0.0.0-20261219162539-60a1a26dcde8 h1:929dFnSOEbnxsgpm9imT3GIOp4ELwIjpyrgDJhHH9rA=
-go.farcloser.world/fragglerock v0.0.0-20261219162539-60a1a26dcde8/go.mod h1:LffYGRqm7nQJwStExPN+812SBdsOHdC6Z0nyeBkevQs=
+go.farcloser.world/fragglerock v0.0.0-20261219182248-491ab180d94f h1:KqKlFLc/V2GGdkEA/lZm9K1Idd5yby4YomM4eqSRCz0=
+go.farcloser.world/fragglerock v0.0.0-20261219182248-491ab180d94f/go.mod h1:rELPDzyizfEncsdZxt/bAr9G5z9uG+5blhlAO++BdaA=
+go.farcloser.world/xhttp v0.0.0-20261219175655-873d70d2b4d4 h1:KGacS/UqSCh4KhafgCtWhWJK2g+ULKARZwaZMIJbCVM=
+go.farcloser.world/xhttp v0.0.0-20261219175655-873d70d2b4d4/go.mod h1:b0IIgQsL8bq0nyHIsTdBggt1Zfie4cf700XwB2/lcDk=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v4 v4.0.0 h1:/LG1pNO84Z4l603j/xMn69CcS5OYhMQ/f7l2LoQUGuw=

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/mycophonic/primordium/fault"
+	"go.farcloser.world/fragglerock"
 	"go.farcloser.world/fragglerock/desec"
 
 	"github.com/farcloser/dnsctl/internal/tokens"
@@ -562,7 +563,7 @@ func TestAFailedCreationSaysWhatItLeft(t *testing.T) {
 func TestATokenWithoutTheRightIsToldSo(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(newAccount().serve))
+	srv := httptest.NewTLSServer(http.HandlerFunc(newAccount().serve))
 	t.Cleanup(srv.Close)
 
 	admin, err := desec.NewAdmin(srv.Client(), srv.URL+"/api/v1/", "a-routine-token")
@@ -571,7 +572,7 @@ func TestATokenWithoutTheRightIsToldSo(t *testing.T) {
 	}
 
 	_, err = (&tokens.Manager{DeSEC: admin}).Plan(t.Context(), config(), false)
-	if !errors.Is(err, fault.ErrAuthenticationFailure) || !strings.Contains(err.Error(), "may manage tokens") ||
+	if !errors.Is(err, fragglerock.ErrUnauthorized) || !strings.Contains(err.Error(), "may manage tokens") ||
 		strings.Contains(err.Error(), "a-routine-token") {
 		t.Fatalf("Plan = %v", err)
 	}
