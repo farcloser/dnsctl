@@ -8,10 +8,12 @@ golangci:
       depguard:
         rules:
           main:
-            # The three dependencies dnsctl is built on: the house
-            # application toolkit, the CLI framework, and the YAML parser
-            # for the zones file. Everything else stays the baseline's $gostd.
+            # The four dependencies dnsctl is built on: the house
+            # application toolkit, the deSEC and Gandi clients, the CLI
+            # framework, and the YAML parser for the zones file. Everything
+            # else stays the baseline's $gostd.
             allow:
               - github.com/mycophonic/primordium
+              - go.farcloser.world/fragglerock
               - github.com/alecthomas/kong
               - go.yaml.in/yaml/v4

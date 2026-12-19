@@ -20,10 +20,10 @@ import (
 	"github.com/mycophonic/primordium/app/shutdown"
 	"github.com/mycophonic/primordium/fault"
 	"github.com/mycophonic/primordium/network/transporter"
+	"go.farcloser.world/fragglerock/desec"
+	"go.farcloser.world/fragglerock/gandi"
 
-	"github.com/farcloser/dnsctl/internal/desec"
 	"github.com/farcloser/dnsctl/internal/domains"
-	"github.com/farcloser/dnsctl/internal/gandi"
 	"github.com/farcloser/dnsctl/internal/reconcile"
 	"github.com/farcloser/dnsctl/internal/tokens"
 	"github.com/farcloser/dnsctl/internal/zones"

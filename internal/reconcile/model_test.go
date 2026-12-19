@@ -23,8 +23,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/farcloser/dnsctl/internal/desec"
-	"github.com/farcloser/dnsctl/internal/gandi"
+	"go.farcloser.world/fragglerock/desec"
+	"go.farcloser.world/fragglerock/gandi"
+
 	"github.com/farcloser/dnsctl/internal/reconcile"
 	"github.com/farcloser/dnsctl/internal/zones"
 )

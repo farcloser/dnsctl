@@ -10,7 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/farcloser/dnsctl/internal/desec"
+	"go.farcloser.world/fragglerock/desec"
+
 	"github.com/farcloser/dnsctl/internal/tokens"
 )
 
