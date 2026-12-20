@@ -32,10 +32,10 @@ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRI
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-go.farcloser.world/fragglerock v0.0.0-20261219205655-2f5173f4e04e h1:nxuc9mBGywYo7HpoxbrL6+1mZRhpzf+6rboReVZsnDg=
-go.farcloser.world/fragglerock v0.0.0-20261219205655-2f5173f4e04e/go.mod h1:ZetqmwKPa/PUMXZyfo9Jh/Lk3NHkxcQEVg6Zlf/6Xd4=
-go.farcloser.world/xhttp v0.0.0-20261219180925-cf5d9e7a45f2 h1:QKsez34DoE1JE1Ne27oNfgFoQjl/2ljnY4HC5kv4kQ0=
-go.farcloser.world/xhttp v0.0.0-20261219180925-cf5d9e7a45f2/go.mod h1:b0IIgQsL8bq0nyHIsTdBggt1Zfie4cf700XwB2/lcDk=
+go.farcloser.world/fragglerock v0.0.0-20261220015538-f03c59afd581 h1:zyyeem0WxERYVm9I9JZKqhCdGHZ5C528d8GVCnvfW38=
+go.farcloser.world/fragglerock v0.0.0-20261220015538-f03c59afd581/go.mod h1:IhWMSDHcd9UBiXYkaFETVjPjZ5ETfcXk1vxU88CHu+4=
+go.farcloser.world/xhttp v0.0.0-20261220000427-34da558d8f3a h1:ZkVHgoj2FlO2yuMSg1CvN/pa9bVQRw75NA+xOdxSUmU=
+go.farcloser.world/xhttp v0.0.0-20261220000427-34da558d8f3a/go.mod h1:b0IIgQsL8bq0nyHIsTdBggt1Zfie4cf700XwB2/lcDk=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v4 v4.0.0 h1:/LG1pNO84Z4l603j/xMn69CcS5OYhMQ/f7l2LoQUGuw=
