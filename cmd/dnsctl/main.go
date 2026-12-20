@@ -9,9 +9,11 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"time"
 
@@ -19,9 +21,11 @@ import (
 	"github.com/mycophonic/primordium/app"
 	"github.com/mycophonic/primordium/app/shutdown"
 	"github.com/mycophonic/primordium/fault"
-	"github.com/mycophonic/primordium/network/transporter"
 	"go.farcloser.world/fragglerock/desec"
 	"go.farcloser.world/fragglerock/gandi"
+	"go.farcloser.world/xhttp"
+	"go.farcloser.world/xhttp/limit"
+	"go.farcloser.world/xhttp/retry"
 
 	"github.com/farcloser/dnsctl/internal/domains"
 	"github.com/farcloser/dnsctl/internal/reconcile"
@@ -41,7 +45,10 @@ const (
 const hoursPerDay = 24
 
 // deSEC allows two record-set writes per second per zone, and both
-// services answer 429 with Retry-After, which the transport honours.
+// services answer 429 with Retry-After, which the transport honours for a
+// read and a PUT: a POST that is refused is not sent again, and the run
+// fails. deSEC is asked at TLS 1.3 with a post-quantum hybrid key exchange
+// and nothing less.
 const (
 	requestsPerSecond = 2
 	maxRetries        = 5
@@ -71,8 +78,9 @@ Tokens come from the environment, never from a flag. Each is read from its varia
 var version = "dev"
 
 type rootCommand struct {
-	DesecBaseURL string `default:"https://desec.io/api/v1/"         help:"deSEC API base."        hidden:""`
-	GandiBaseURL string `default:"https://api.gandi.net/v5/domain/" help:"Gandi domain API base." hidden:""`
+	DesecBaseURL string `default:"https://desec.io/api/v1/"                                                                  help:"deSEC API base."        hidden:""`
+	GandiBaseURL string `default:"https://api.gandi.net/v5/domain/"                                                          help:"Gandi domain API base." hidden:""`
+	Roots        string `help:"Certificate authorities both API bases are trusted by, in place of the system's: a PEM file." hidden:""                     type:"existingfile"`
 
 	Check   checkCommand   `cmd:"" help:"Load and validate the zones file. No token and no network."`
 	Plan    planCommand    `cmd:"" help:"Show what apply would change. Exit 2 when something would, 1 when apply would refuse it."`
@@ -129,17 +137,42 @@ var (
 	errFlagged = errors.New("something to look at")
 )
 
-// transportOptions is one client's rate limit and retry policy; each
-// service gets a client of its own so its TLS can differ.
-func transportOptions(legacyTLS bool) transporter.Options {
-	return transporter.Options{
-		MaxPerSecond:   requestsPerSecond,
-		MaxRetries:     maxRetries,
-		InitialBackoff: initialBackoff,
-		MaxBackoff:     maxBackoff,
-		UserAgent:      "dnsctl",
-		LegacyTLS:      legacyTLS,
+// client returns one service's HTTP client, at the TLS level that service
+// takes: each has a transport of its own, so its level and its pace are
+// its alone.
+func (root *rootCommand) client(level xhttp.TLSLevel) (*http.Client, error) {
+	config := xhttp.Config{
+		TLS: level,
+		// Both services are vouched for by the public web's authorities,
+		// none of which issues the keys xhttp takes by default.
+		Certificates: xhttp.AnyKeys,
+		UserAgent:    "dnsctl",
 	}
+
+	// The system's roots when the flag is not given.
+	if root.Roots != "" {
+		pem, err := os.ReadFile(root.Roots)
+		if err != nil {
+			return nil, fmt.Errorf("%w: --roots: %w", fault.ErrReadFailure, err)
+		}
+
+		config.Roots = x509.NewCertPool()
+		if !config.Roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%w: --roots: %s holds no certificate", fault.ErrInvalidArgument, root.Roots)
+		}
+	}
+
+	client := xhttp.NewClient(config)
+
+	// The pace under the retries: a retry is spaced as a first attempt is.
+	transport := limit.Spaced(client.Transport, time.Second/requestsPerSecond)
+	client.Transport = retry.NewTransport(transport, retry.Options{
+		Retries:    maxRetries,
+		Backoff:    initialBackoff,
+		MaxBackoff: maxBackoff,
+	})
+
+	return client, nil
 }
 
 // registrar returns what reads Gandi and what writes to it, on one
@@ -154,7 +187,10 @@ func (root *rootCommand) registrar() (*gandi.Reader, *gandi.Writer, error) {
 	// api.gandi.net refuses a TLS 1.3 handshake ("protocol version not
 	// supported", the server's alert, on every attempt) and answers at
 	// 1.2, so this one client gets Go's default TLS. Nothing else does.
-	client := transporter.NewClient(transportOptions(true))
+	client, err := root.client(xhttp.Legacy)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	reader, err := gandi.NewReader(client, root.GandiBaseURL, token)
 	if err != nil {
@@ -188,9 +224,10 @@ func (root *rootCommand) reconciler() (*reconcile.Reconciler, error) {
 		return nil, err
 	}
 
-	// deSEC speaks TLS 1.3 and takes the process default: 1.3, hybrid
-	// post-quantum key exchange only.
-	client := transporter.NewClient(transportOptions(false))
+	client, err := root.client(xhttp.AnyHybrid)
+	if err != nil {
+		return nil, err
+	}
 
 	if rec.Zones, err = desec.NewReader(client, root.DesecBaseURL, routine); err != nil {
 		return nil, fmt.Errorf("deSEC client: %w", err)
@@ -283,12 +320,17 @@ func (root *rootCommand) tokens(ctx context.Context, path string, prune bool) (*
 		return nil, nil, err
 	}
 
-	client, err := desec.NewAdmin(transporter.NewClient(transportOptions(false)), root.DesecBaseURL, admin)
+	client, err := root.client(xhttp.AnyHybrid)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	account, err := desec.NewAdmin(client, root.DesecBaseURL, admin)
 	if err != nil {
 		return nil, nil, fmt.Errorf("deSEC client: %w", err)
 	}
 
-	manager := &tokens.Manager{DeSEC: client}
+	manager := &tokens.Manager{DeSEC: account}
 
 	plan, err := manager.Plan(ctx, cfg, prune)
 	if err != nil {
