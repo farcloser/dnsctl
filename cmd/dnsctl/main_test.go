@@ -257,6 +257,26 @@ type created struct {
 	mu     sync.Mutex
 	exists bool
 	writes []string
+	// How many POSTs each service is still to turn away with a 429
+	// before it takes one.
+	desecLimit, gandiLimit int
+}
+
+// turnedAway answers a POST with a 429 while some are left to be, and
+// reports whether it did.
+func (c *created) turnedAway(w http.ResponseWriter, r *http.Request, left *int) bool {
+	if r.Method != http.MethodPost || *left == 0 {
+		return false
+	}
+
+	*left--
+
+	c.writes = append(c.writes, "429")
+
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
+
+	return true
 }
 
 func (c *created) desec(w http.ResponseWriter, r *http.Request) {
@@ -276,6 +296,7 @@ func (c *created) desec(w http.ResponseWriter, r *http.Request) {
 		c.writes = append(c.writes, "refused: "+r.Method+" "+path)
 
 		http.Error(w, "not this token's to do", http.StatusForbidden)
+	case c.turnedAway(w, r, &c.desecLimit):
 	case creation:
 		c.exists = true
 		c.writes = append(c.writes, "desec create")
@@ -307,6 +328,7 @@ func (c *created) gandi(w http.ResponseWriter, r *http.Request) {
 		c.writes = append(c.writes, "refused: "+r.Method+" "+path)
 
 		http.Error(w, "not this token's to do", http.StatusForbidden)
+	case c.turnedAway(w, r, &c.gandiLimit):
 	case r.Method == http.MethodGet && path == "nameservers":
 		_ = json.NewEncoder(w).Encode(reconcile.Nameservers())
 	case r.Method == http.MethodGet && path == "dnskeys":
@@ -450,6 +472,22 @@ func TestRootsAreWhatTrustsAStandIn(t *testing.T) {
 		if code != exitError || !strings.Contains(errOut.String(), tc.want) || f.asked.Load() != 0 {
 			t.Errorf("%s: exit %d, requests %d, stderr %q", name, code, f.asked.Load(), errOut.String())
 		}
+	}
+}
+
+// A creation a service turns away with a 429 is asked again after the wait
+// it names, the zone's at deSEC and the key's at Gandi, and the run goes on.
+func TestACreationTurnedAwayForItsRateIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	services := &created{desecLimit: 1, gandiLimit: 1}
+	env := environment{envDesec: routineToken, envDesecCreate: creationToken, envGandi: registrarToken}
+
+	code, stdout, stderr := commandOn(t, services.desec, services.gandi, env, "apply", zonesFile)
+
+	want := []string{"429", "desec create", "desec rrsets", "429", "gandi create key"}
+	if code != exitOK || !slices.Equal(services.writes, want) {
+		t.Fatalf("exit %d, writes %v, want %v\nstdout %q\nstderr %q", code, services.writes, want, stdout, stderr)
 	}
 }
 
