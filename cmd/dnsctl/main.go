@@ -45,10 +45,9 @@ const (
 const hoursPerDay = 24
 
 // deSEC allows two record-set writes per second per zone, and both
-// services answer 429 with Retry-After, which the transport honours for a
-// read and a PUT: a POST that is refused is not sent again, and the run
-// fails. deSEC is asked at TLS 1.3 with a post-quantum hybrid key exchange
-// and nothing less.
+// services answer 429 with Retry-After, which the transport honours
+// whatever the request. deSEC is asked at TLS 1.3 with a post-quantum
+// hybrid key exchange and nothing less.
 const (
 	requestsPerSecond = 2
 	maxRetries        = 5
