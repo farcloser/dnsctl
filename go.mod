@@ -6,7 +6,7 @@ require (
 	github.com/alecthomas/kong v1.17.0
 	github.com/mycophonic/primordium v0.15.1
 	go.farcloser.world/fragglerock v0.0.0-20261220015538-f03c59afd581
-	go.farcloser.world/xhttp v0.0.0-20261220000427-34da558d8f3a
+	go.farcloser.world/xhttp v0.0.0-20261220203217-fe314a21817a
 	go.yaml.in/yaml/v4 v4.0.0
 )
 
