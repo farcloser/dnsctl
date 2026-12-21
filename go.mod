@@ -5,8 +5,8 @@ go 1.27.0
 require (
 	github.com/alecthomas/kong v1.17.0
 	github.com/mycophonic/primordium v0.15.1
-	go.farcloser.world/fragglerock v0.0.0-20261221061523-c2418d1885a5
-	go.farcloser.world/xhttp v0.0.0-20261221060525-3d2f213b33b1
+	go.farcloser.world/fragglerock v0.0.0-20261221135238-79c25c7c0dd6
+	go.farcloser.world/xhttp v0.0.0-20261221080336-547789c1fdb5
 	go.yaml.in/yaml/v4 v4.0.0
 )
 
