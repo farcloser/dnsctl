@@ -34,8 +34,8 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 go.farcloser.world/fragglerock v0.0.0-20261223053117-9f49957aeaac h1:ZrX56LCAKUKEhTXDhon5zhRDazwfG2i+dAlxnWj2B6Q=
 go.farcloser.world/fragglerock v0.0.0-20261223053117-9f49957aeaac/go.mod h1:WrOCDz7gmKBBO6ddBUaSC7mL1pIewlR+cLg9nFBWW0k=
-go.farcloser.world/xhttp v0.0.0-20261223013743-af09ead96bf5 h1:6CUQx75gsuw8oMq4MYSFaClc6HRP2Ugw++eE6SVIRuI=
-go.farcloser.world/xhttp v0.0.0-20261223013743-af09ead96bf5/go.mod h1:b0IIgQsL8bq0nyHIsTdBggt1Zfie4cf700XwB2/lcDk=
+go.farcloser.world/xhttp v0.0.0-20261223070533-e80043457bf7 h1:SvSw8fp5uO0kA3/BKHjW3A4AI5CuUKrBhLzn6E7QaCc=
+go.farcloser.world/xhttp v0.0.0-20261223070533-e80043457bf7/go.mod h1:b0IIgQsL8bq0nyHIsTdBggt1Zfie4cf700XwB2/lcDk=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v4 v4.0.0 h1:/LG1pNO84Z4l603j/xMn69CcS5OYhMQ/f7l2LoQUGuw=
