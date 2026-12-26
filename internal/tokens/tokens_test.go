@@ -223,13 +223,13 @@ token infra-create, for create
 		t.Errorf("writes = %v", acct.writes)
 	}
 
-	if again, planErr := m.Plan(
-		t.Context(),
-		config(),
-		true,
-	); planErr != nil || !again.Empty() ||
-		text(again) != "No changes.\n" {
-		t.Fatalf("second plan: %v\n%s", planErr, text(again))
+	again, err := m.Plan(t.Context(), config(), true)
+	if err != nil {
+		t.Fatalf("second plan: %v", err)
+	}
+
+	if !again.Empty() || text(again) != "No changes.\n" {
+		t.Fatalf("second plan:\n%s", text(again))
 	}
 }
 
@@ -308,8 +308,12 @@ func TestPruneRemovesWhatTheFileDoesNotImply(t *testing.T) {
 	cfg.Tokens = zones.Tokens{Apply: "infra-apply"}
 
 	plan, err := m.Plan(t.Context(), cfg, true)
-	if err != nil || plan.Refused() != nil {
-		t.Fatalf("Plan: %v, %v", err, plan.Refused())
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	if plan.Refused() != nil {
+		t.Fatalf("Plan: %v", plan.Refused())
 	}
 
 	if err = m.Apply(t.Context(), plan, ""); err != nil {
@@ -783,8 +787,12 @@ func TestAnyAccountConvergesOrIsRefused(t *testing.T) {
 		}
 
 		again, err := m.Plan(t.Context(), cfg, prune)
-		if err != nil || !again.Empty() || again.Refused() != nil {
-			t.Fatalf("seed %d: the second plan is not empty: %v\n%s", seed, err, text(again))
+		if err != nil {
+			t.Fatalf("seed %d: the second plan: %v", seed, err)
+		}
+
+		if !again.Empty() || again.Refused() != nil {
+			t.Fatalf("seed %d: the second plan is not empty:\n%s", seed, text(again))
 		}
 	}
 
