@@ -182,8 +182,12 @@ func TestLoadReadsThePhase(t *testing.T) {
 	}
 
 	cfg, err := zones.Load(write(t, valid))
-	if err != nil || cfg.Zones[0].Phase != "" {
-		t.Fatalf("a zone that names no phase: err=%v phase=%q", err, cfg.Zones[0].Phase)
+	if err != nil {
+		t.Fatalf("a zone that names no phase: %v", err)
+	}
+
+	if cfg.Zones[0].Phase != "" {
+		t.Fatalf("a zone that names no phase: phase=%q", cfg.Zones[0].Phase)
 	}
 }
 
